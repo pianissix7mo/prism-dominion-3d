@@ -1,0 +1,2091 @@
+import { AIR_SEG, CELLS, ECO, WAY, fmtNum, gxOf, gyOf } from '../data/constants';
+import { ELEMENTS } from '../data/elements';
+import { SPECIALS } from '../data/specials';
+import { Sound } from '../audio/sound';
+import {
+  addDecal,
+  gemStat,
+  keptGems,
+  newRoundSlots,
+  pushToast,
+  refreshAuras,
+  spawnBeam,
+  spawnPillar,
+  spawnRing,
+  spawnRune,
+  spawnShards,
+  syncCombatDrones,
+  totalWaveClearIncome,
+  type EnemyUnit,
+  type GameState,
+  type GemCell,
+  type PlagueMark,
+  type ProjectileVfx,
+  type SpawnSpec,
+} from './state';
+import { computeCoachAdvice } from './coach';
+
+export function armorFactor(a: number): number {
+  return a >= 0 ? 20 / (20 + a) : Math.min(2.0, 1 - a * 0.03);
+}
+
+export function execMult(e: EnemyUnit, scale: number): number {
+  return scale ? 1 + scale * Math.max(0, 1 - e.hp / e.maxHp) : 1;
+}
+
+export function spawnEnemy(S: GameState, spec: SpawnSpec): void {
+  S.enemies.push({
+    id: S.nextId++,
+    kind: spec.kind,
+    name: spec.name,
+    x: WAY[0].x + 0.5,
+    y: WAY[0].y + 0.5,
+    hp: spec.hp,
+    maxHp: spec.hp,
+    armor: spec.armor,
+    speed: spec.speed,
+    bounty: spec.bounty,
+    leak: spec.leak,
+    fly: spec.fly,
+    isBoss: spec.isBoss,
+    regen: spec.regen,
+    dist: 0,
+    left: spec.fly ? AIR_SEG.len : S.route ? S.route.steps : 74,
+    ang: 0,
+    hitFlash: 0,
+    dead: false,
+    slow: 0,
+    slowT: 0,
+    stunT: 0,
+    stunImmT: 0,
+    shred: 0,
+    shredT: 0,
+    amp: 0,
+    ampT: 0,
+    lunarCrit: 0,
+    lunarT: 0,
+    rewindCd: 0,
+    kbCd: 0,
+    midasMult: 0,
+    midasT: 0,
+    bossCoinCd: 0,
+    eclipseStacks: 0,
+    eclipseT: 0,
+    mirrorMark: null,
+    poisons: [],
+    burnDps: 0,
+    burnT: 0,
+    burnTower: null,
+    plagueMark: null,
+  });
+}
+
+export function addSlow(e: EnemyUnit, v: number, d: number): void {
+  const eff = e.isBoss ? v * 0.5 : v;
+  if (eff >= e.slow || e.slowT <= 0) {
+    e.slow = eff;
+    e.slowT = Math.max(e.slowT, d);
+  }
+}
+
+export function addStun(e: EnemyUnit, d: number): void {
+  if (e.dead || e.stunImmT > 0) return;
+  const eff = e.isBoss ? d * 0.25 : d;
+  if (eff > e.stunT) {
+    e.stunT = eff;
+    e.stunImmT = eff + (e.isBoss ? 3.2 : 1.35);
+    Sound.stun();
+  }
+}
+
+export function addShred(S: GameState, e: EnemyUnit, v: number, d: number): void {
+  const eff = Math.round(v * (1 + S.tech.crit * 0.15));
+  if (eff >= e.shred || e.shredT <= 0) {
+    e.shred = eff;
+    e.shredT = Math.max(e.shredT, d);
+  }
+}
+
+export function addAmp(e: EnemyUnit, v: number, d: number): void {
+  if (v >= e.amp || e.ampT <= 0) {
+    e.amp = v;
+    e.ampT = Math.max(e.ampT, d);
+  }
+}
+
+export function addLunar(e: EnemyUnit, v: number, d: number): void {
+  if (v >= e.lunarCrit || e.lunarT <= 0) {
+    e.lunarCrit = v;
+    e.lunarT = Math.max(e.lunarT, d);
+  }
+}
+
+export function addMidas(S: GameState, e: EnemyUnit, mult: number, d: number, bossCoin = 0): void {
+  if (mult >= e.midasMult || e.midasT <= 0) {
+    e.midasMult = mult;
+    e.midasT = Math.max(e.midasT, d);
+  }
+  if (bossCoin > 0 && e.isBoss && e.bossCoinCd <= 0) {
+    const scaled = Math.round(bossCoin * (1 + S.minerEffLv * 0.35));
+    e.bossCoinCd = 1.0;
+    S.gold += scaled;
+    S.earnedGold += scaled;
+    if (S.floats.length < 48) {
+      S.floats.push({
+        x: e.x,
+        y: e.y,
+        z: 1.25,
+        text: `+${fmtNum(scaled)}g`,
+        col: '#ffe899',
+        life: 0.7,
+        maxLife: 0.7,
+        big: false,
+      });
+    }
+  }
+}
+
+export function addMirror(
+  e: EnemyUnit,
+  pct: number,
+  dur: number,
+  rad: number,
+  base: number,
+  tower: GemCell,
+): void {
+  if (e.dead) return;
+  if (!e.mirrorMark) {
+    e.mirrorMark = { stored: 0, pct, t: dur, maxT: dur, rad, base, tower };
+  } else {
+    e.mirrorMark.pct = Math.max(e.mirrorMark.pct, pct);
+    e.mirrorMark.rad = Math.max(e.mirrorMark.rad, rad);
+    e.mirrorMark.base = Math.max(e.mirrorMark.base, base);
+  }
+}
+
+export function addKnockback(e: EnemyUnit, distAmt: number): void {
+  if (e.dead || e.kbCd > 0) return;
+  e.kbCd = 1.65;
+  e.dist = Math.max(0, e.dist - (e.isBoss ? distAmt * 0.25 : distAmt));
+}
+
+export function addPoison(
+  S: GameState,
+  e: EnemyUnit,
+  dps: number,
+  d: number,
+  tower: GemCell | null,
+  pm: PlagueMark | null = null,
+): void {
+  const eff = dps * (1 + S.tech.crit * 0.15) * Math.pow(1.08, S.tech.crit);
+  if (e.poisons.length < 3) {
+    e.poisons.push({ dps: eff, t: d, tower });
+  } else {
+    let mi = 0;
+    for (let i = 1; i < e.poisons.length; i++) {
+      if (e.poisons[i].dps < e.poisons[mi].dps) mi = i;
+    }
+    if (eff >= e.poisons[mi].dps) e.poisons[mi] = { dps: eff, t: d, tower };
+    else e.poisons[mi].t = Math.max(e.poisons[mi].t, d);
+  }
+  if (pm) e.plagueMark = pm;
+}
+
+export function rewindEnemy(
+  S: GameState,
+  e: EnemyUnit,
+  distAmt: number,
+  tag = '↺ 回溯',
+  col = '#7efce8',
+): void {
+  if (e.dead || e.rewindCd > 0) return;
+  e.rewindCd = 4.5;
+  e.dist = Math.max(0, e.dist - (e.isBoss ? distAmt * 0.3 : distAmt));
+  if (S.floats.length < 48) {
+    S.floats.push({ x: e.x, y: e.y, z: 1.05, text: tag, col, life: 0.75, maxLife: 0.75, big: false });
+  }
+}
+
+export function detonateMirror(S: GameState, e: EnemyUnit): void {
+  if (!e.mirrorMark) return;
+  const mk = e.mirrorMark;
+  e.mirrorMark = null;
+  const dmg = mk.base + mk.stored * mk.pct;
+  if (dmg <= 1) return;
+  Sound.mirrorBoom();
+  spawnRing(S, e.x, e.y, '#ff5c8a', mk.rad, 0.45);
+  spawnRing(S, e.x, e.y, '#ffffff', mk.rad * 0.58, 0.3);
+  spawnShards(S, e.x, e.y, 0.5, '#ff8cb0', 12);
+  S.floats.push({
+    x: e.x,
+    y: e.y,
+    z: 1.18,
+    text: `镜爆 ${fmtNum(dmg)}!`,
+    col: '#ff96b8',
+    life: 0.9,
+    maxLife: 0.9,
+    big: true,
+  });
+  for (const o of S.enemies) {
+    if (!o.dead && Math.hypot(o.x - e.x, o.y - e.y) <= mk.rad) {
+      applyDamage(S, o, dmg, mk.tower, { pure: true, silent: true, noMirror: true });
+    }
+  }
+}
+
+export function killEnemy(S: GameState, e: EnemyUnit, tower: GemCell | null): void {
+  e.dead = true;
+  const bonusGold = e.midasT > 0 ? Math.max(1, Math.round(e.bounty * e.midasMult)) : 0;
+  const totalGold = e.bounty + bonusGold;
+  S.gold += totalGold;
+  S.earnedGold += totalGold;
+  S.totalKills++;
+  if (tower) {
+    tower.kills++;
+    const sp = tower.specId ? SPECIALS[tower.specId] : null;
+    if (sp && sp.greedPerKill) tower.greedBonus = (tower.greedBonus || 0) + sp.greedPerKill;
+  }
+  Sound.kill(e.isBoss);
+  spawnShards(
+    S,
+    e.x,
+    e.y,
+    e.fly ? 1.65 : 0.4,
+    e.isBoss ? '#ff9ea8' : e.midasT > 0 ? '#ffe58a' : e.fly ? '#9ecdf7' : '#e6dfd0',
+    e.isBoss ? 26 : 6,
+  );
+  if (e.isBoss) {
+    S.shake = Math.max(S.shake, 10);
+    spawnRing(S, e.x, e.y, '#eb7c85', 3.4, 0.65);
+    spawnRing(S, e.x, e.y, '#ffe399', 2.0, 0.45);
+  }
+  if (S.floats.length < 48) {
+    S.floats.push({
+      x: e.x,
+      y: e.y,
+      z: e.fly ? 1.8 : 0.7,
+      text: `+${fmtNum(totalGold)}g${bonusGold ? '✦' : ''}`,
+      col: bonusGold ? '#fff0a6' : '#f0ca72',
+      life: 0.75,
+      maxLife: 0.75,
+      big: e.isBoss || bonusGold > 0,
+    });
+  }
+  if (e.mirrorMark) detonateMirror(S, e);
+  if (e.plagueMark && e.poisons.length > 0) {
+    const pm = e.plagueMark;
+    spawnRing(S, e.x, e.y, pm.col, 2.4, 0.42);
+    addDecal(S, e.x, e.y, 1.5, 'acid');
+    for (const o of S.enemies) {
+      if (!o.dead && Math.hypot(o.x - e.x, o.y - e.y) <= 2.4) {
+        addPoison(S, o, pm.dps, 4.5, pm.tower, pm);
+        applyDamage(S, o, pm.burst, pm.tower, { pure: true, silent: true });
+      }
+    }
+  }
+}
+
+export function applyDamage(
+  S: GameState,
+  e: EnemyUnit | null,
+  raw: number,
+  tower: GemCell | null,
+  opts: {
+    pure?: boolean;
+    isCrit?: boolean;
+    silent?: boolean;
+    noMirror?: boolean;
+    execPct?: number;
+    execBoss?: number;
+  } = {},
+): number {
+  if (!e || e.dead) return 0;
+  let d = raw;
+  if (!opts.pure) d *= armorFactor(e.armor - (e.shredT > 0 ? e.shred : 0));
+  if (e.ampT > 0) d *= 1 + e.amp;
+  d = Math.max(1, d);
+  const dealt = Math.min(e.hp, d);
+  e.hp -= d;
+  e.hitFlash = 1;
+  S.totalDmg += dealt;
+  if (tower) {
+    tower.dmg += dealt;
+    tower.waveDmg = (tower.waveDmg || 0) + dealt;
+  }
+  if (!opts.noMirror && e.mirrorMark) e.mirrorMark.stored += dealt;
+
+  if (opts.isCrit) {
+    Sound.hit(tower?.specId || tower?.elem || 'diamond', true);
+    if (S.floats.length < 48) {
+      S.floats.push({
+        x: e.x,
+        y: e.y,
+        z: e.fly ? 2.1 : 0.95,
+        text: `${fmtNum(d)}!`,
+        col: '#ffe594',
+        life: 0.7,
+        maxLife: 0.7,
+        big: true,
+      });
+    }
+    if (
+      tower?.specId === 'celestial_arbiter' ||
+      tower?.specId === 'genesis_omniprism' ||
+      tower?.specId === 'immortal_sovereign'
+    ) {
+      S.shake = Math.max(S.shake, 3.0);
+    }
+  } else if (!opts.silent) {
+    Sound.hit(tower?.specId || tower?.elem || 'std', false);
+  }
+
+  if (!e.dead && opts.execPct) {
+    const th = e.isBoss ? opts.execBoss || 0.05 : opts.execPct;
+    if (e.hp / e.maxHp <= th) {
+      S.totalDmg += e.hp;
+      if (tower) {
+        tower.dmg += e.hp;
+        tower.waveDmg += e.hp;
+      }
+      e.hp = 0;
+      S.floats.push({
+        x: e.x,
+        y: e.y,
+        z: 1.15,
+        text: '终焉斩杀!',
+        col: '#ffdf9e',
+        life: 0.85,
+        maxLife: 0.85,
+        big: true,
+      });
+      spawnRing(S, e.x, e.y, '#c490ff', 2.0, 0.4);
+    }
+  }
+  if (e.hp <= 0.001 && !e.dead) killEnemy(S, e, tower);
+  return dealt;
+}
+
+function doRicochet(
+  S: GameState,
+  g: GemCell,
+  st: ReturnType<typeof gemStat>,
+  firstTarget: EnemyUnit,
+  cfg: {
+    bounces?: number;
+    bounceGrow?: number;
+    col?: string;
+    lunarCrit?: number;
+    slow?: number;
+    shred?: number;
+    midasMult?: number;
+    bossCoin?: number;
+    execScale?: number;
+    execPct?: number;
+    execBoss?: number;
+    echoBoss?: boolean;
+  },
+): void {
+  let cur = firstTarget;
+  let curDmg = st.dmg;
+  const hitCount = new Map<number, number>([[cur.id, 1]]);
+  const applyHit = (e: EnemyUnit, d: number, first: boolean) => {
+    if (cfg.lunarCrit) addLunar(e, cfg.lunarCrit, 4.5);
+    if (cfg.slow) addSlow(e, cfg.slow, 2.2);
+    if (cfg.shred) addShred(S, e, cfg.shred, 5.0);
+    if (cfg.midasMult) addMidas(S, e, cfg.midasMult, 6.0, cfg.bossCoin || 0);
+    const isCrit = Math.random() < Math.min(0.99, st.critC + (e.lunarT > 0 ? e.lunarCrit : 0));
+    const finalD = d * execMult(e, cfg.execScale || 0) * (isCrit ? st.critX : 1);
+    applyDamage(S, e, finalD, g, {
+      isCrit: isCrit && first,
+      silent: !first,
+      execPct: cfg.execPct || 0,
+      execBoss: cfg.execBoss,
+    });
+  };
+  applyHit(cur, curDmg, true);
+  const totalBounces = cfg.bounces || 3;
+  for (let b = 0; b < totalBounces; b++) {
+    let next: EnemyUnit | null = null;
+    let bd = 4.6;
+    for (const e of S.enemies) {
+      if (e.dead || e.id === cur.id) continue;
+      const d = Math.hypot(e.x - cur.x, e.y - cur.y);
+      const pen = (hitCount.get(e.id) || 0) * 1.4;
+      if (d + pen < bd) {
+        bd = d + pen;
+        next = e;
+      }
+    }
+    if (!next && cfg.echoBoss && !cur.dead && cur.isBoss && b < Math.ceil(totalBounces * 0.5)) {
+      curDmg *= 1 + (cfg.bounceGrow || 0.18);
+      const a = b * 1.9 + S.time * 4;
+      spawnBeam(S, {
+        x1: cur.x + Math.cos(a) * 1.2,
+        y1: cur.y + Math.sin(a) * 1.2,
+        z1: 1.1,
+        x2: cur.x,
+        y2: cur.y,
+        z2: 0.5,
+        col: cfg.col || '#f0ccff',
+        core: '#ffffff',
+        w: 2.2,
+        life: 0.22,
+        maxLife: 0.22,
+      });
+      applyHit(cur, curDmg * 0.85, false);
+      continue;
+    }
+    if (!next) break;
+    curDmg *= 1 + (cfg.bounceGrow || 0.14);
+    hitCount.set(next.id, (hitCount.get(next.id) || 0) + 1);
+    spawnBeam(S, {
+      x1: cur.x,
+      y1: cur.y,
+      z1: cur.fly ? 1.65 : 0.45,
+      x2: next.x,
+      y2: next.y,
+      z2: next.fly ? 1.65 : 0.45,
+      col: cfg.col || '#f0ccff',
+      core: '#ffffff',
+      w: 2.0,
+      life: 0.22,
+      maxLife: 0.22,
+    });
+    applyHit(next, curDmg, false);
+    cur = next;
+  }
+}
+
+function acquireTargets(S: GameState, g: GemCell, range: number, maxN = 1): EnemyUnit[] {
+  const gx = gxOf(g.c) + 0.5;
+  const gy = gyOf(g.c) + 0.5;
+  const list: EnemyUnit[] = [];
+  for (const e of S.enemies) {
+    if (!e.dead && Math.hypot(e.x - gx, e.y - gy) <= range + 0.15) list.push(e);
+  }
+  if (!list.length) return [];
+  if (g.mode === 'strong') list.sort((a, b) => b.hp - a.hp);
+  else if (g.mode === 'close') {
+    list.sort((a, b) => Math.hypot(a.x - gx, a.y - gy) - Math.hypot(b.x - gx, b.y - gy));
+  } else list.sort((a, b) => a.left - b.left);
+  return list.slice(0, maxN);
+}
+
+function stepDrones(S: GameState, dt: number): void {
+  const keptMap = new Map<number, GemCell>();
+  for (const g of keptGems(S)) keptMap.set(g.id, g);
+  for (const d of S.drones) {
+    const owner = keptMap.get(d.ownerId);
+    if (!owner || !owner.specId) continue;
+    const sp = SPECIALS[owner.specId];
+    const st = gemStat(S, owner);
+    const ox = gxOf(owner.c) + 0.5;
+    const oy = gyOf(owner.c) + 0.5;
+    if (d.cd > 0) d.cd -= dt;
+    let target: EnemyUnit | null = null;
+    if (S.phase === 'COMBAT' && S.enemies.length) {
+      const list = S.enemies.filter(
+        e => !e.dead && Math.hypot(e.x - ox, e.y - oy) <= st.range + 0.5,
+      );
+      if (list.length) {
+        list.sort((a, b) => a.left - b.left);
+        target = list[d.idx % Math.min(list.length, 4)] || list[0];
+      }
+    }
+    let gx: number;
+    let gy: number;
+    if (target) {
+      const oa = S.time * 2.8 + d.idx * 1.7;
+      gx = target.x + Math.cos(oa) * 1.2;
+      gy = target.y + Math.sin(oa) * 1.2;
+    } else {
+      const oa = S.time * 1.45 + (d.idx / d.total) * Math.PI * 2;
+      const r =
+        sp.tier === 'immortal' ? 2.1 : sp.tier === 'eternal' ? 1.55 : sp.tier === 'mythic' ? 1.25 : 0.95;
+      gx = ox + Math.cos(oa) * r;
+      gy = oy + Math.sin(oa) * r;
+    }
+    const dx = gx - d.x;
+    const dy = gy - d.y;
+    const dist = Math.hypot(dx, dy);
+    const spd = target ? (sp.tier === 'immortal' ? 12.0 : 8.2) : 4.5;
+    if (dist > 0.05) {
+      d.x += (dx / dist) * Math.min(dist, spd * dt);
+      d.y += (dy / dist) * Math.min(dist, spd * dt);
+      d.ang = Math.atan2(dy, dx);
+    }
+    if (target && d.cd <= 0 && Math.hypot(target.x - d.x, target.y - d.y) <= 3.2) {
+      const droneSpd =
+        (sp.droneRate || 2.5) *
+        (1 + 0.06 * (owner.star || 0)) *
+        (1 + S.tech.spd * 0.08) *
+        (1 + (owner.auraSpd || 0)) *
+        (S.overdriveT > 0 ? 1.45 : 1);
+      d.cd = 1 / droneSpd;
+      const dmg =
+        (sp.droneDmg || 50) *
+        st.m *
+        (target.fly ? sp.airBonus || 1 : 1) *
+        execMult(target, sp.execScale ? sp.execScale * 0.4 : 0);
+      const isCrit =
+        Math.random() < Math.min(0.99, st.critC + (target.lunarT > 0 ? target.lunarCrit : 0));
+      spawnBeam(S, {
+        x1: d.x,
+        y1: d.y,
+        z1: d.z,
+        x2: target.x,
+        y2: target.y,
+        z2: target.fly ? 1.65 : 0.4,
+        col: d.col,
+        core: '#ffffff',
+        w: sp.tier === 'immortal' ? 2.8 : sp.tier === 'eternal' ? 2.2 : 1.5,
+        life: 0.14,
+        maxLife: 0.14,
+      });
+      if (sp.shred) addShred(S, target, sp.shred, 4.5);
+      if (sp.kbDist) addKnockback(target, sp.kbDist * 0.45);
+      if (sp.midasMult) addMidas(S, target, sp.midasMult, 5.0, sp.bossCoin || 0);
+      applyDamage(S, target, isCrit ? dmg * st.critX : dmg, owner, {
+        isCrit,
+        silent: true,
+        execPct: sp.tier === 'immortal' ? sp.execPct : 0,
+        execBoss: sp.execBoss,
+      });
+    }
+  }
+}
+
+export function fireTower(S: GameState, g: GemCell): boolean {
+  const st = gemStat(S, g);
+  const gx = gxOf(g.c) + 0.5;
+  const gy = gyOf(g.c) + 0.5;
+  const gz = g.specId ? 1.15 : 0.45 + g.q * 0.16;
+  const rollCrit = (t: EnemyUnit | null) => {
+    const c = Math.min(0.99, st.critC + (t && t.lunarT > 0 ? t.lunarCrit : 0));
+    const isCrit = Math.random() < c;
+    return { isCrit, dmg: isCrit ? st.dmg * st.critX : st.dmg };
+  };
+
+  if (g.specId) {
+    const sp = SPECIALS[g.specId];
+    g.shotsFired = (g.shotsFired || 0) + 1;
+
+    // === TIER 4 IMMORTAL GOD CANNON ===
+    if (sp.id === 'immortal_sovereign') {
+      const targets = acquireTargets(S, g, st.range, 1);
+      if (!targets.length) return false;
+      const p = targets[0];
+      const pz = p.fly ? 1.65 : 0.4;
+      g.recoil = 1;
+      p.eclipseStacks = Math.min(50, (p.eclipseStacks || 0) + 4);
+      p.eclipseT = 6.5;
+      const { isCrit, dmg } = rollCrit(p);
+      const cols = ['#ffe48a', '#ff7096', '#8ef5ff', '#d49eff'];
+      const col = cols[g.shotsFired % cols.length];
+      const mult = (1 + p.eclipseStacks * (sp.eclipseStep || 0.45)) * execMult(p, sp.execScale || 6.5);
+
+      spawnPillar(S, p.x, p.y, col, isCrit ? 2.1 : 1.5, 0.55);
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz + 0.55,
+        x2: p.x,
+        y2: p.y,
+        z2: pz,
+        col,
+        core: '#ffffff',
+        w: isCrit ? 6.0 : 4.2,
+        life: 0.32,
+        maxLife: 0.32,
+      });
+      spawnRing(S, p.x, p.y, col, sp.splashR!, 0.45);
+      Sound.hit('immortal_sovereign', isCrit);
+
+      for (const e of S.enemies) {
+        if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= sp.splashR!) {
+          addShred(S, e, sp.shred!, 7.0);
+          addSlow(e, sp.slow!, 3.0);
+          addAmp(e, sp.amp!, 4.0);
+          addLunar(e, sp.lunarCrit!, 5.0);
+          addMidas(S, e, sp.midasMult!, 7.0, sp.bossCoin);
+          addMirror(e, sp.mirrorPct!, sp.mirrorDur!, sp.mirrorRad!, sp.mirrorBase! * st.m, g);
+          if (Math.random() < 0.55) addStun(e, sp.stunT!);
+          const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.38 : 1);
+          applyDamage(S, e, dmg * mult * (e.id === p.id ? 1 : 0.72), g, {
+            isCrit: isCrit && e.id === p.id,
+            silent: e.id !== p.id,
+            execPct: sp.execPct,
+            execBoss: sp.execBoss,
+          });
+          if (!e.dead) {
+            applyDamage(S, e, crush, g, {
+              pure: true,
+              silent: true,
+              execPct: sp.execPct,
+              execBoss: sp.execBoss,
+            });
+          }
+        }
+      }
+      const vis = new Set<number>([p.id]);
+      let cur = p;
+      let cDmg = dmg * 0.75;
+      for (let h = 1; h < (sp.chain || 12); h++) {
+        let next: EnemyUnit | null = null;
+        let bd = 6.5;
+        for (const e of S.enemies) {
+          if (!e.dead && !vis.has(e.id)) {
+            const d = Math.hypot(e.x - cur.x, e.y - cur.y);
+            if (d < bd) {
+              bd = d;
+              next = e;
+            }
+          }
+        }
+        if (!next) break;
+        vis.add(next.id);
+        spawnBeam(S, {
+          x1: cur.x,
+          y1: cur.y,
+          z1: cur.fly ? 1.65 : 0.4,
+          x2: next.x,
+          y2: next.y,
+          z2: next.fly ? 1.65 : 0.4,
+          col: cols[(h + g.shotsFired) % 4],
+          core: '#ffffff',
+          w: 2.6,
+          life: 0.28,
+          maxLife: 0.28,
+          jagged: true,
+        });
+        addShred(S, next, sp.shred!, 6.5);
+        addAmp(next, sp.amp!, 4.0);
+        addMidas(S, next, sp.midasMult!, 6.5, sp.bossCoin);
+        applyDamage(S, next, cDmg * execMult(next, sp.execScale! * 0.6), g, {
+          silent: true,
+          execPct: sp.execPct,
+          execBoss: sp.execBoss,
+        });
+        cDmg *= 0.94;
+        cur = next;
+      }
+      if (g.shotsFired % (sp.cataclysmEvery || 3) === 0) {
+        S.shake = Math.max(S.shake, 7.5);
+        spawnRune(S, p.x, p.y, 4.8, '#ffe699', 1.3);
+        const victims = S.enemies.filter(e => !e.dead).slice(0, 18);
+        victims.forEach((v, idx) => {
+          spawnPillar(S, v.x, v.y, cols[idx % 4], 0.72, 0.38);
+          rewindEnemy(S, v, 4.2, '👑 鸿蒙放逐!', '#ffe48a');
+          applyDamage(S, v, st.dmg * 2.2 * execMult(v, sp.execScale! * 0.5), g, {
+            pure: true,
+            silent: true,
+            execPct: sp.execPct,
+            execBoss: sp.execBoss,
+          });
+        });
+        if (S.zones.length < 6) {
+          S.zones.push({
+            kind: 'oblivion',
+            x: p.x,
+            y: p.y,
+            r: 3.6,
+            life: 3.2,
+            maxLife: 3.2,
+            dps: st.dmg * 1.4,
+            implosion: st.dmg * 4.5,
+            slow: 0.7,
+            tower: g,
+          });
+          S.zones.push({
+            kind: 'doomstorm',
+            x: p.x,
+            y: p.y,
+            r: 3.4,
+            life: 4.5,
+            maxLife: 4.5,
+            zapT: 0.12,
+            zapDmg: st.dmg * 0.9,
+            slow: 0.6,
+            stunT: 0.55,
+            mirrorPct: sp.mirrorPct,
+            mirrorDur: sp.mirrorDur,
+            mirrorRad: sp.mirrorRad,
+            mirrorBase: sp.mirrorBase! * st.m,
+            tower: g,
+          });
+        }
+      }
+      return true;
+    }
+
+    if (sp.aura) {
+      const hits = acquireTargets(S, g, st.range, 99);
+      if (!hits.length) return false;
+      g.recoil = 1;
+      Sound.hit(sp.id, false);
+      spawnRing(S, gx, gy, sp.ringCol, st.range, 0.52);
+      addDecal(S, gx, gy, st.range * 0.72, 'frost');
+      const pm = sp.deathBurst
+        ? { dps: sp.poisonDps! * st.m, burst: sp.deathBurst * st.m, tower: g, col: sp.ringCol }
+        : null;
+      for (const e of hits) {
+        addSlow(e, sp.slow!, 2.2);
+        addAmp(e, sp.amp!, 2.4);
+        if (sp.poisonDps) addPoison(S, e, sp.poisonDps * st.m, 4.2, g, pm);
+        if (sp.rewindDist && g.shotsFired % 3 === 0) rewindEnemy(S, e, sp.rewindDist);
+        applyDamage(S, e, st.dmg, g, {
+          pure: true,
+          silent: true,
+          execPct: sp.execPct || 0,
+          execBoss: sp.execBoss,
+        });
+      }
+      if (sp.bhEvery && g.shotsFired % sp.bhEvery === 0) {
+        const t0 = hits[0];
+        S.zones.push({
+          kind: 'oblivion',
+          x: t0.x,
+          y: t0.y,
+          r: 3.2,
+          life: 2.8,
+          maxLife: 2.8,
+          dps: st.dmg * 0.9,
+          implosion: st.dmg * 2.2,
+          slow: 0.65,
+          tower: g,
+        });
+        spawnRune(S, t0.x, t0.y, 3.2, '#c48eff', 1.2);
+      }
+      return true;
+    }
+
+    const targets = acquireTargets(S, g, st.range, sp.multi || 1);
+    if (!targets.length) return false;
+    const p = targets[0];
+    const pz = p.fly ? 1.65 : 0.4;
+    g.recoil = 1;
+
+    if (sp.bounces) {
+      for (const t of targets) {
+        spawnBeam(S, {
+          x1: gx,
+          y1: gy,
+          z1: gz,
+          x2: t.x,
+          y2: t.y,
+          z2: t.fly ? 1.65 : 0.4,
+          col: sp.ringCol,
+          core: '#ffffff',
+          w: sp.tier === 'eternal' ? 3.2 : sp.tier === 'mythic' ? 2.6 : 2.0,
+          life: 0.22,
+          maxLife: 0.22,
+        });
+        doRicochet(S, g, st, t, {
+          bounces: sp.bounces,
+          bounceGrow: sp.bounceGrow,
+          col: sp.ringCol,
+          lunarCrit: sp.lunarCrit,
+          slow: sp.slow,
+          shred: sp.shred,
+          midasMult: sp.midasMult,
+          bossCoin: sp.bossCoin,
+          execScale: sp.execScale,
+          execPct: sp.execPct,
+          execBoss: sp.execBoss,
+          echoBoss: sp.echoBoss,
+        });
+      }
+      return true;
+    }
+
+    if (
+      sp.id === 'amber_guillotine' ||
+      sp.id === 'molten_amber_vault' ||
+      sp.id === 'solar_amber_dynasty'
+    ) {
+      S.shots.push({
+        x: gx,
+        y: gy,
+        z: gz,
+        target: p,
+        tx: p.x,
+        ty: p.y,
+        tz: pz,
+        speed: 17.5,
+        col: sp.hi,
+        trail: sp.hex,
+        size: sp.tier === 'mythic' ? 6.6 : 5.2,
+        tower: g,
+        dmg: st.dmg,
+        kind: sp.id,
+      });
+      return true;
+    }
+
+    if (sp.id === 'astral_prism') {
+      const { isCrit, dmg } = rollCrit(p);
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz,
+        x2: p.x,
+        y2: p.y,
+        z2: pz,
+        col: '#b8d4ff',
+        core: '#ffffff',
+        w: isCrit ? 3.4 : 2.3,
+        life: 0.24,
+        maxLife: 0.24,
+      });
+      applyDamage(S, p, dmg, g, { isCrit });
+      const refs = S.enemies
+        .filter(e => !e.dead && e.id !== p.id && Math.hypot(e.x - p.x, e.y - p.y) <= 3.6)
+        .sort((a, b) => Math.hypot(a.x - p.x, a.y - p.y) - Math.hypot(b.x - p.x, b.y - p.y))
+        .slice(0, sp.refract);
+      ['#ff8e99', '#ffe18f', '#8ce3c4'].forEach((rc, i) => {
+        const o = refs[i];
+        if (!o) return;
+        spawnBeam(S, {
+          x1: p.x,
+          y1: p.y,
+          z1: pz,
+          x2: o.x,
+          y2: o.y,
+          z2: o.fly ? 1.65 : 0.4,
+          col: rc,
+          core: '#ffffff',
+          w: 1.8,
+          life: 0.28,
+          maxLife: 0.28,
+        });
+        applyDamage(S, o, dmg * (sp.refractK || 0.68), g, { silent: true });
+      });
+    } else if (sp.id === 'voltaic_core') {
+      const vis = new Set<number>([p.id]);
+      let cur = p;
+      let dmg = rollCrit(p).dmg;
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz,
+        x2: cur.x,
+        y2: cur.y,
+        z2: pz,
+        col: '#ffe285',
+        core: '#ffffff',
+        w: 2.3,
+        life: 0.22,
+        maxLife: 0.22,
+        jagged: true,
+      });
+      addShred(S, cur, sp.shred!, 5.0);
+      applyDamage(S, cur, dmg, g);
+      for (let h = 1; h < (sp.chain || 6); h++) {
+        let next: EnemyUnit | null = null;
+        let bd = 3.5;
+        for (const e of S.enemies) {
+          if (!e.dead && !vis.has(e.id)) {
+            const d = Math.hypot(e.x - cur.x, e.y - cur.y);
+            if (d < bd) {
+              bd = d;
+              next = e;
+            }
+          }
+        }
+        if (!next) break;
+        vis.add(next.id);
+        dmg *= 0.93;
+        spawnBeam(S, {
+          x1: cur.x,
+          y1: cur.y,
+          z1: cur.fly ? 1.65 : 0.4,
+          x2: next.x,
+          y2: next.y,
+          z2: next.fly ? 1.65 : 0.4,
+          col: '#8fd4ff',
+          core: '#ffffff',
+          w: 1.8,
+          life: 0.24,
+          maxLife: 0.24,
+          jagged: true,
+        });
+        addShred(S, next, sp.shred!, 5.0);
+        applyDamage(S, next, dmg, g, { silent: true });
+        cur = next;
+      }
+    } else if (sp.id === 'crimson_supernova') {
+      const dx = p.x - gx;
+      const dy = p.y - gy;
+      const len = Math.hypot(dx, dy) || 1;
+      const ux = dx / len;
+      const uy = dy / len;
+      const reach = st.range + 1.8;
+      const { isCrit, dmg } = rollCrit(p);
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz,
+        x2: gx + ux * reach,
+        y2: gy + uy * reach,
+        z2: 0.45,
+        col: '#ff4f6c',
+        core: '#fff2cf',
+        w: isCrit ? 4.8 : 3.4,
+        life: 0.32,
+        maxLife: 0.32,
+      });
+      Sound.hit('crimson_supernova', isCrit);
+      for (const e of S.enemies) {
+        if (e.dead) continue;
+        const proj = (e.x - gx) * ux + (e.y - gy) * uy;
+        if (
+          proj >= -0.3 &&
+          proj <= reach + 0.4 &&
+          Math.abs((e.x - gx) * -uy + (e.y - gy) * ux) <= 0.88
+        ) {
+          applyDamage(S, e, dmg * (e.isBoss ? sp.bossBonus || 1.25 : 1), g, {
+            isCrit: isCrit && e.id === p.id,
+            silent: true,
+          });
+          spawnShards(S, e.x, e.y, 0.45, '#ffba82', 3);
+        }
+      }
+    } else if (sp.id === 'void_rift') {
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz,
+        x2: p.x,
+        y2: p.y,
+        z2: pz,
+        col: '#9a7aff',
+        core: '#e5d9ff',
+        w: 2.0,
+        life: 0.28,
+        maxLife: 0.28,
+      });
+      S.zones.push({
+        kind: 'blackhole',
+        x: p.x,
+        y: p.y,
+        r: sp.bhR!,
+        life: sp.bhDur!,
+        maxLife: sp.bhDur!,
+        dps: sp.bhDps! * st.m,
+        implosion: st.dmg * 1.45,
+        slow: 0.46,
+        tower: g,
+      });
+      applyDamage(S, p, st.dmg * 0.65, g, { pure: true, silent: true });
+    } else if (sp.id === 'midas_chalice') {
+      const { isCrit, dmg } = rollCrit(p);
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz,
+        x2: p.x,
+        y2: p.y,
+        z2: pz,
+        col: '#ffd45c',
+        core: '#fffbe6',
+        w: isCrit ? 3.2 : 2.2,
+        life: 0.22,
+        maxLife: 0.22,
+      });
+      addMidas(S, p, sp.midasMult!, 6.0, sp.bossCoin);
+      applyDamage(S, p, dmg, g, { isCrit });
+    } else if (sp.id === 'harmonic_spire' || sp.id === 'sovereign_treasury') {
+      for (const t of targets) {
+        const { isCrit, dmg } = rollCrit(t);
+        spawnBeam(S, {
+          x1: gx,
+          y1: gy,
+          z1: gz + 0.1,
+          x2: t.x,
+          y2: t.y,
+          z2: t.fly ? 1.65 : 0.4,
+          col: sp.hex,
+          core: '#ffffff',
+          w: sp.tier === 'mythic' ? 3.0 : 2.0,
+          life: 0.2,
+          maxLife: 0.2,
+        });
+        if (sp.midasMult) addMidas(S, t, sp.midasMult, 6.5, sp.bossCoin);
+        applyDamage(S, t, dmg, g, { isCrit });
+      }
+    } else if (sp.id === 'obsidian_hammer') {
+      S.shots.push({
+        x: gx,
+        y: gy,
+        z: gz,
+        target: p,
+        tx: p.x,
+        ty: p.y,
+        tz: pz,
+        speed: 15.5,
+        col: '#e3c8ff',
+        trail: '#7b52a8',
+        size: 6.2,
+        tower: g,
+        dmg: st.dmg,
+        kind: 'obsidian_hammer',
+      });
+    } else if (sp.id === 'siphon_eclipse') {
+      p.eclipseStacks = Math.min(35, (p.eclipseStacks || 0) + 1);
+      p.eclipseT = 4.8;
+      const { isCrit, dmg } = rollCrit(p);
+      const mult = 1 + p.eclipseStacks * sp.eclipseStep!;
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz,
+        x2: p.x,
+        y2: p.y,
+        z2: pz,
+        col: '#b868ff',
+        core: '#ffe08a',
+        w: 2.2 + Math.min(2.6, p.eclipseStacks * 0.14),
+        life: 0.2,
+        maxLife: 0.2,
+      });
+      const drain = Math.min(st.dmg * 3.5, p.maxHp * sp.maxHpDrain! * (p.isBoss ? 0.45 : 1));
+      applyDamage(S, p, dmg * mult + drain, g, { isCrit });
+    } else if (sp.id === 'abyssal_judge') {
+      p.eclipseStacks = Math.min(40, (p.eclipseStacks || 0) + 2);
+      p.eclipseT = 5.2;
+      const mult = 1 + p.eclipseStacks * sp.eclipseStep!;
+      spawnPillar(S, p.x, p.y, '#b66eff', 1.1, 0.42);
+      spawnRing(S, p.x, p.y, '#ff8e70', sp.splashR!, 0.42);
+      S.shake = Math.max(S.shake, 4.0);
+      Sound.hit('abyssal_judge', false);
+      for (const e of S.enemies) {
+        if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= sp.splashR!) {
+          addStun(e, sp.stunT!);
+          addShred(S, e, sp.shred!, 5.5);
+          const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.35 : 1);
+          applyDamage(S, e, st.dmg * mult * (e.id === p.id ? 1 : 0.72), g, {
+            silent: e.id !== p.id,
+            execPct: sp.execPct,
+            execBoss: sp.execBoss,
+          });
+          if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
+        }
+      }
+    } else if (sp.id === 'aegis_bastion') {
+      const { isCrit, dmg } = rollCrit(p);
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz,
+        x2: p.x,
+        y2: p.y,
+        z2: pz,
+        col: '#8fd2ff',
+        core: '#fff7d6',
+        w: 2.8,
+        life: 0.22,
+        maxLife: 0.22,
+      });
+      addKnockback(p, sp.kbDist!);
+      addAmp(p, sp.amp!, 4.0);
+      applyDamage(S, p, dmg, g, { isCrit });
+      spawnRing(S, p.x, p.y, '#b8e4ff', 1.1, 0.24);
+    } else if (
+      sp.id === 'swarm_hive' ||
+      sp.id === 'valkyrie_carrier' ||
+      sp.id === 'emperor_aurelia'
+    ) {
+      const { isCrit, dmg } = rollCrit(p);
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz + 0.2,
+        x2: p.x,
+        y2: p.y,
+        z2: pz,
+        col: sp.ringCol,
+        core: '#ffffff',
+        w: sp.tier === 'eternal' ? 3.8 : 2.2,
+        life: 0.22,
+        maxLife: 0.22,
+      });
+      if (sp.tier === 'eternal') spawnPillar(S, p.x, p.y, '#ffe48a', 0.9, 0.36);
+      if (sp.midasMult) addMidas(S, p, sp.midasMult, 6.5, sp.bossCoin || 0);
+      if (sp.shred) addShred(S, p, sp.shred, 5.5);
+      if (sp.kbDist) addKnockback(p, sp.kbDist);
+      applyDamage(S, p, dmg * (p.fly ? sp.airBonus || 1 : 1), g, { isCrit });
+    } else if (sp.id === 'storm_beacon' || sp.id === 'cataclysm_mirror') {
+      const isDoom = !!sp.doomCloud;
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz + 0.2,
+        x2: p.x,
+        y2: p.y,
+        z2: pz,
+        col: isDoom ? '#ff5989' : '#78caff',
+        core: '#ffffff',
+        w: isDoom ? 3.0 : 2.2,
+        life: 0.22,
+        maxLife: 0.22,
+        jagged: true,
+      });
+      applyDamage(S, p, st.dmg, g);
+      if (sp.mirrorPct) addMirror(p, sp.mirrorPct, sp.mirrorDur!, sp.mirrorRad!, sp.mirrorBase! * st.m, g);
+      if (S.zones.filter(z => (z.kind === 'storm' || z.kind === 'doomstorm') && z.tower?.id === g.id).length < 2) {
+        S.zones.push({
+          kind: isDoom ? 'doomstorm' : 'storm',
+          x: p.x,
+          y: p.y,
+          r: sp.cloudR!,
+          life: sp.cloudDur!,
+          maxLife: sp.cloudDur!,
+          zapT: 0.15,
+          zapDmg: sp.cloudZapDmg! * st.m,
+          slow: sp.slow,
+          stunT: sp.stunT,
+          mirrorPct: sp.mirrorPct || 0,
+          mirrorDur: sp.mirrorDur || 0,
+          mirrorRad: sp.mirrorRad || 0,
+          mirrorBase: (sp.mirrorBase || 0) * st.m,
+          tower: g,
+        });
+      }
+    } else if (sp.id === 'blood_prism') {
+      const { isCrit, dmg } = rollCrit(p);
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz,
+        x2: p.x,
+        y2: p.y,
+        z2: pz,
+        col: '#ff3b6b',
+        core: '#ffd6e2',
+        w: 2.8,
+        life: 0.24,
+        maxLife: 0.24,
+      });
+      addMirror(p, sp.mirrorPct!, sp.mirrorDur!, sp.mirrorRad!, sp.mirrorBase! * st.m, g);
+      applyDamage(S, p, dmg, g, { isCrit });
+      spawnRing(S, p.x, p.y, '#ff5c8a', 1.2, 0.26);
+    } else if (sp.id === 'ragnarok_monolith') {
+      p.eclipseStacks = Math.min(45, (p.eclipseStacks || 0) + 3);
+      p.eclipseT = 6.0;
+      const mult = 1 + p.eclipseStacks * sp.eclipseStep!;
+      spawnPillar(S, p.x, p.y, '#ff4d73', 1.5, 0.52);
+      spawnRing(S, p.x, p.y, '#c875ff', sp.splashR!, 0.48);
+      S.shake = Math.max(S.shake, 5.5);
+      Sound.hit('ragnarok_monolith', false);
+      const doExile = g.shotsFired % (sp.exileEvery || 5) === 0;
+      if (doExile) spawnRune(S, p.x, p.y, sp.splashR!, '#ff6699', 1.1);
+      for (const e of S.enemies) {
+        if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= sp.splashR!) {
+          addStun(e, sp.stunT!);
+          addShred(S, e, sp.shred!, 6.0);
+          addMirror(e, sp.mirrorPct!, sp.mirrorDur!, sp.mirrorRad!, sp.mirrorBase! * st.m, g);
+          if (doExile) rewindEnemy(S, e, sp.exileDist!, '⚡ 末日放逐!', '#ff8aa8');
+          const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.35 : 1);
+          applyDamage(S, e, st.dmg * mult * (e.id === p.id ? 1 : 0.72), g, {
+            silent: e.id !== p.id,
+            execPct: sp.execPct,
+            execBoss: sp.execBoss,
+          });
+          if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
+        }
+      }
+      if (g.shotsFired % 3 === 0) {
+        S.zones.push({
+          kind: 'doomstorm',
+          x: p.x,
+          y: p.y,
+          r: sp.cloudR!,
+          life: sp.cloudDur!,
+          maxLife: sp.cloudDur!,
+          zapT: 0.12,
+          zapDmg: sp.cloudZapDmg! * st.m,
+          slow: sp.slow,
+          stunT: 0.4,
+          mirrorPct: sp.mirrorPct,
+          mirrorDur: sp.mirrorDur,
+          mirrorRad: sp.mirrorRad,
+          mirrorBase: sp.mirrorBase! * st.m,
+          tower: g,
+        });
+      }
+    } else if (sp.id === 'celestial_arbiter') {
+      const { isCrit, dmg } = rollCrit(p);
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz + 0.25,
+        x2: p.x,
+        y2: p.y,
+        z2: pz,
+        col: '#ffe58f',
+        core: '#ffffff',
+        w: isCrit ? 4.4 : 3.0,
+        life: 0.28,
+        maxLife: 0.28,
+      });
+      if (isCrit) spawnPillar(S, p.x, p.y, '#ffe89e', 0.9, 0.38);
+      addShred(S, p, sp.shred!, 6.0);
+      applyDamage(S, p, dmg, g, { isCrit });
+      spawnRing(S, p.x, p.y, '#ffe599', isCrit ? 2.2 : 1.2, 0.34);
+      const vis = new Set<number>([p.id]);
+      let cur = p;
+      let cDmg = dmg * 0.65;
+      for (let h = 1; h < (sp.chain || 5); h++) {
+        let next: EnemyUnit | null = null;
+        let bd = 4.0;
+        for (const e of S.enemies) {
+          if (!e.dead && !vis.has(e.id)) {
+            const d = Math.hypot(e.x - cur.x, e.y - cur.y);
+            if (d < bd) {
+              bd = d;
+              next = e;
+            }
+          }
+        }
+        if (!next) break;
+        vis.add(next.id);
+        spawnBeam(S, {
+          x1: cur.x,
+          y1: cur.y,
+          z1: cur.fly ? 1.65 : 0.4,
+          x2: next.x,
+          y2: next.y,
+          z2: next.fly ? 1.65 : 0.4,
+          col: '#a4d4ff',
+          core: '#ffffff',
+          w: 2.1,
+          life: 0.26,
+          maxLife: 0.26,
+          jagged: true,
+        });
+        addShred(S, next, sp.shred!, 6.0);
+        applyDamage(S, next, cDmg, g, { silent: true });
+        cDmg *= 0.9;
+        cur = next;
+      }
+    } else if (sp.id === 'chrono_weaver') {
+      for (const t of targets) {
+        S.shots.push({
+          x: gx,
+          y: gy,
+          z: gz,
+          target: t,
+          tx: t.x,
+          ty: t.y,
+          tz: t.fly ? 1.65 : 0.4,
+          speed: 20,
+          col: '#a6fff5',
+          trail: '#52e8d6',
+          size: 4.4,
+          tower: g,
+          dmg: st.dmg,
+          kind: 'chrono_weaver',
+        });
+      }
+      if (g.shotsFired % 4 === 0) {
+        S.zones.push({
+          kind: 'timewarp',
+          x: p.x,
+          y: p.y,
+          r: 2.6,
+          life: 1.5,
+          maxLife: 1.5,
+          dps: st.dmg * 0.85,
+          slow: 0.55,
+          tower: g,
+        });
+        spawnRune(S, p.x, p.y, 2.6, '#7efce8', 1.1);
+        for (const e of S.enemies) {
+          if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= 2.6) rewindEnemy(S, e, sp.rewindDist!);
+        }
+      }
+    } else if (sp.id === 'genesis_omniprism') {
+      const { isCrit, dmg } = rollCrit(p);
+      const cols = ['#8ff5ff', '#ffe28a', '#ff8fb8', '#a3ffcf'];
+      const col = cols[g.shotsFired % 4];
+      spawnPillar(S, p.x, p.y, col, isCrit ? 1.45 : 0.95, 0.48);
+      spawnBeam(S, {
+        x1: gx,
+        y1: gy,
+        z1: gz + 0.35,
+        x2: p.x,
+        y2: p.y,
+        z2: pz,
+        col,
+        core: '#ffffff',
+        w: isCrit ? 4.8 : 3.4,
+        life: 0.3,
+        maxLife: 0.3,
+      });
+      spawnRing(S, p.x, p.y, col, sp.splashR!, 0.42);
+      for (const e of S.enemies) {
+        if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= sp.splashR!) {
+          addShred(S, e, sp.shred!, 6.5);
+          applyDamage(S, e, dmg * (e.id === p.id ? 1 : 0.62), g, {
+            isCrit: isCrit && e.id === p.id,
+            silent: e.id !== p.id,
+          });
+        }
+      }
+      const vis = new Set<number>([p.id]);
+      let cur = p;
+      let cDmg = dmg * 0.62;
+      for (let h = 1; h < (sp.chain || 6); h++) {
+        let next: EnemyUnit | null = null;
+        let bd = 4.6;
+        for (const e of S.enemies) {
+          if (!e.dead && !vis.has(e.id)) {
+            const d = Math.hypot(e.x - cur.x, e.y - cur.y);
+            if (d < bd) {
+              bd = d;
+              next = e;
+            }
+          }
+        }
+        if (!next) break;
+        vis.add(next.id);
+        spawnBeam(S, {
+          x1: cur.x,
+          y1: cur.y,
+          z1: cur.fly ? 1.65 : 0.4,
+          x2: next.x,
+          y2: next.y,
+          z2: next.fly ? 1.65 : 0.4,
+          col: cols[(h + g.shotsFired) % 4],
+          core: '#ffffff',
+          w: 2.3,
+          life: 0.28,
+          maxLife: 0.28,
+          jagged: true,
+        });
+        addShred(S, next, sp.shred!, 6.5);
+        applyDamage(S, next, cDmg, g, { silent: true });
+        cDmg *= 0.92;
+        cur = next;
+      }
+      if (g.shotsFired % (sp.rainEvery || 4) === 0) {
+        S.enemies
+          .filter(e => !e.dead)
+          .slice(0, 12)
+          .forEach((v, idx) => {
+            spawnPillar(S, v.x, v.y, cols[idx % 4], 0.55, 0.34);
+            applyDamage(S, v, st.dmg * 0.85, g, { pure: true, silent: true });
+          });
+      }
+    } else if (sp.id === 'emerald_tempest') {
+      for (const t of targets) {
+        S.shots.push({
+          x: gx,
+          y: gy,
+          z: gz,
+          target: t,
+          tx: t.x,
+          ty: t.y,
+          tz: t.fly ? 1.65 : 0.4,
+          speed: 19.5,
+          col: '#c9ffeb',
+          trail: '#30ce94',
+          size: 4.2,
+          tower: g,
+          dmg: st.dmg,
+          kind: 'emerald_tempest',
+        });
+      }
+    } else {
+      S.shots.push({
+        x: gx,
+        y: gy,
+        z: gz,
+        target: p,
+        tx: p.x,
+        ty: p.y,
+        tz: pz,
+        speed: sp.solarMeteor ? 13.0 : 15.0,
+        col: sp.hi,
+        trail: sp.hex,
+        size: sp.solarMeteor ? 7.2 : 5.4,
+        tower: g,
+        dmg: st.dmg,
+        kind: sp.id,
+      });
+    }
+    return true;
+  }
+
+  // Base Gems (10 elements)
+  const E = ELEMENTS[g.elem!];
+  const targets = acquireTargets(S, g, st.range, g.elem === 'emerald' ? E.multi![g.q] : 1);
+  if (!targets.length) return false;
+  g.recoil = 1;
+
+  if (E.instant) {
+    const t = targets[0];
+    const { isCrit, dmg } = rollCrit(t);
+    spawnBeam(S, {
+      x1: gx,
+      y1: gy,
+      z1: gz,
+      x2: t.x,
+      y2: t.y,
+      z2: t.fly ? 1.65 : 0.4,
+      col: E.hex,
+      core: E.hi,
+      w: 1.6 + g.q * 0.35,
+      life: 0.17,
+      maxLife: 0.17,
+    });
+    addShred(S, t, E.shred![g.q], E.shredT!);
+    applyDamage(S, t, dmg, g, { isCrit });
+    spawnShards(S, t.x, t.y, t.fly ? 1.65 : 0.4, E.hi, 3);
+    return true;
+  }
+
+  if (g.elem === 'pearl') {
+    const t = targets[0];
+    spawnBeam(S, {
+      x1: gx,
+      y1: gy,
+      z1: gz,
+      x2: t.x,
+      y2: t.y,
+      z2: t.fly ? 1.65 : 0.4,
+      col: E.hex,
+      core: '#ffffff',
+      w: 1.7 + g.q * 0.3,
+      life: 0.19,
+      maxLife: 0.19,
+    });
+    doRicochet(S, g, st, t, {
+      bounces: E.bounces![g.q],
+      bounceGrow: E.bounceGrow,
+      col: E.hex,
+      lunarCrit: E.lunarCrit,
+    });
+    return true;
+  }
+
+  for (const t of targets) {
+    S.shots.push({
+      x: gx,
+      y: gy,
+      z: gz,
+      target: t,
+      tx: t.x,
+      ty: t.y,
+      tz: t.fly ? 1.65 : 0.4,
+      speed: E.projV,
+      col: E.hi,
+      trail: E.hex,
+      size: 3.1 + g.q * 0.55,
+      tower: g,
+      dmg: st.dmg,
+      kind: g.elem!,
+    });
+  }
+  return true;
+}
+
+function onShotImpact(S: GameState, p: ProjectileVfx): void {
+  const g = p.tower;
+  const st = gemStat(S, g);
+  const t = p.target && !p.target.dead ? p.target : null;
+  const critChance = Math.min(0.99, st.critC + (t && t.lunarT > 0 ? t.lunarCrit : 0));
+  const isCrit = Math.random() < critChance;
+  const dmg = isCrit ? p.dmg * st.critX : p.dmg;
+
+  if (
+    p.kind === 'amber_guillotine' ||
+    p.kind === 'molten_amber_vault' ||
+    p.kind === 'solar_amber_dynasty'
+  ) {
+    const sp = SPECIALS[p.kind];
+    spawnRing(S, p.tx, p.ty, sp.ringCol, sp.splashR!, 0.38);
+    spawnShards(S, p.tx, p.ty, 0.4, sp.hi, sp.tier === 'mythic' ? 14 : 9);
+    if (sp.tier === 'mythic') {
+      addDecal(S, p.tx, p.ty, sp.splashR! * 0.78, 'scorch');
+      S.shake = Math.max(S.shake, 3.5);
+    }
+    for (const e of S.enemies) {
+      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= sp.splashR!) {
+        if (sp.midasMult) addMidas(S, e, sp.midasMult, 6.5, sp.bossCoin || 0);
+        if (sp.shred) addShred(S, e, sp.shred, 5.5);
+        if (sp.slow) addSlow(e, sp.slow, 2.5);
+        if (sp.burnDps) {
+          e.burnDps = Math.max(e.burnDps, sp.burnDps * st.m * st.techDot);
+          e.burnT = Math.max(e.burnT, 3.8);
+          e.burnTower = g;
+        }
+        const fd = dmg * execMult(e, sp.execScale || 0) * (e === t ? 1 : 0.72);
+        applyDamage(S, e, fd, g, {
+          isCrit: isCrit && e === t,
+          silent: e !== t,
+          execPct: sp.execPct || 0,
+          execBoss: sp.execBoss,
+        });
+      }
+    }
+    return;
+  }
+
+  if (p.kind === 'obsidian_hammer') {
+    const sp = SPECIALS.obsidian_hammer;
+    spawnRing(S, p.tx, p.ty, '#c99cff', sp.splashR!, 0.38);
+    spawnShards(S, p.tx, p.ty, 0.4, '#e0c7ff', 12);
+    S.shake = Math.max(S.shake, 3.0);
+    for (const e of S.enemies) {
+      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= sp.splashR!) {
+        addStun(e, sp.stunT!);
+        addShred(S, e, sp.shred!, 5.0);
+        const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.38 : 1);
+        applyDamage(S, e, dmg * (e === t ? 1 : 0.72), g, {
+          isCrit: isCrit && e === t,
+          silent: e !== t,
+        });
+        if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
+      }
+    }
+    return;
+  }
+
+  if (p.kind === 'solar_cataclysm') {
+    const sp = SPECIALS.solar_cataclysm;
+    spawnPillar(S, p.tx, p.ty, '#ffb84d', 1.35, 0.46);
+    spawnRing(S, p.tx, p.ty, '#ff9838', sp.splashR!, 0.48);
+    addDecal(S, p.tx, p.ty, sp.splashR! * 0.85, 'scorch');
+    spawnShards(S, p.tx, p.ty, 0.5, '#ffe082', 16);
+    S.shake = Math.max(S.shake, 4.5);
+    S.zones.push({
+      kind: 'solar',
+      x: p.tx,
+      y: p.ty,
+      r: sp.splashR! * 0.85,
+      life: sp.zoneDur!,
+      maxLife: sp.zoneDur!,
+      dps: sp.burnDps! * st.m,
+      shred: sp.shred,
+      tower: g,
+    });
+    for (const e of S.enemies) {
+      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= sp.splashR!) {
+        addShred(S, e, sp.shred!, 5.5);
+        applyDamage(S, e, dmg * (e === t ? 1 : 0.72), g, {
+          isCrit: isCrit && e === t,
+          silent: e !== t,
+        });
+      }
+    }
+    return;
+  }
+
+  if (p.kind === 'magma_heart') {
+    const sp = SPECIALS.magma_heart;
+    spawnRing(S, p.tx, p.ty, '#f29555', sp.splashR!, 0.38);
+    addDecal(S, p.tx, p.ty, sp.splashR! * 0.72, 'scorch');
+    spawnShards(S, p.tx, p.ty, 0.35, '#ffbe78', 10);
+    S.shake = Math.max(S.shake, 2.2);
+    for (const e of S.enemies) {
+      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= sp.splashR!) {
+        e.burnDps = Math.max(e.burnDps, sp.burnDps! * st.m * st.techDot);
+        e.burnT = Math.max(e.burnT, 3.5);
+        e.burnTower = g;
+        applyDamage(S, e, dmg * (e === t ? 1 : 0.72), g, {
+          isCrit: isCrit && e === t,
+          silent: e !== t,
+        });
+      }
+    }
+    return;
+  }
+
+  if (p.kind === 'plague_crown') {
+    const sp = SPECIALS.plague_crown;
+    spawnRing(S, p.tx, p.ty, '#a974eb', sp.splashR!, 0.35);
+    addDecal(S, p.tx, p.ty, sp.splashR! * 0.65, 'acid');
+    spawnShards(S, p.tx, p.ty, 0.35, '#8ee8be', 8);
+    const pm: PlagueMark = {
+      dps: sp.poisonDps! * st.m,
+      burst: sp.deathBurst! * st.m,
+      tower: g,
+      col: '#b07ff0',
+    };
+    for (const e of S.enemies) {
+      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= sp.splashR!) {
+        addPoison(S, e, sp.poisonDps! * st.m, 4.8, g, pm);
+        applyDamage(S, e, dmg, g, { isCrit: isCrit && e === t, silent: e !== t });
+      }
+    }
+    return;
+  }
+
+  if (p.kind === 'emerald_tempest' || p.kind === 'chrono_weaver') {
+    const sp = SPECIALS[p.kind];
+    if (t) {
+      if (sp.slow) addSlow(t, sp.slow, 1.5);
+      applyDamage(S, t, dmg * (t.fly ? sp.airBonus || 1.85 : 1), g, { isCrit });
+    }
+    spawnShards(S, p.tx, p.ty, p.tz, sp.hi, 4);
+    return;
+  }
+
+  const E = ELEMENTS[g.elem!];
+  const q = g.q;
+  if (p.kind === 'ruby') {
+    const rad = E.splashR![q];
+    spawnRing(S, p.tx, p.ty, E.hi, rad, 0.28);
+    addDecal(S, p.tx, p.ty, rad * 0.6, 'scorch');
+    spawnShards(S, p.tx, p.ty, 0.3, E.hi, 5);
+    for (const e of S.enemies) {
+      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= rad) {
+        applyDamage(S, e, dmg * (e.fly ? 0.65 : 1) * (e === t ? 1 : E.splashK!), g, {
+          isCrit: isCrit && e === t,
+          silent: e !== t,
+        });
+      }
+    }
+  } else if (p.kind === 'sapphire') {
+    if (t) {
+      addSlow(t, E.slow![q], E.slowT!);
+      addDecal(S, p.tx, p.ty, 0.75, 'frost');
+      applyDamage(S, t, dmg, g, { isCrit });
+    }
+    spawnRing(S, p.tx, p.ty, E.hi, 0.65, 0.22);
+  } else if (p.kind === 'emerald') {
+    if (t) applyDamage(S, t, dmg * (t.fly ? 1.45 : 1), g, { isCrit });
+    spawnShards(S, p.tx, p.ty, p.tz, E.hi, 3);
+  } else if (p.kind === 'amethyst') {
+    if (t) {
+      addPoison(S, t, E.poisonDps![q] * st.m, E.poisonT!, g);
+      addDecal(S, p.tx, p.ty, 0.65, 'acid');
+      applyDamage(S, t, dmg, g, { isCrit });
+    }
+    spawnRing(S, p.tx, p.ty, E.hi, 0.52, 0.2);
+  } else if (p.kind === 'opal') {
+    if (t) applyDamage(S, t, dmg, g, { isCrit });
+    spawnRing(S, p.tx, p.ty, E.hi, 0.6, 0.2);
+  } else if (p.kind === 'amber') {
+    if (t) {
+      addMidas(S, t, E.midasMult![q], 5.0);
+      applyDamage(S, t, dmg * execMult(t, E.execScale![q]), g, { isCrit });
+    }
+    spawnRing(S, p.tx, p.ty, E.hi, 0.75, 0.22);
+  } else if (p.kind === 'onyx') {
+    if (t) {
+      const crush = t.hp * E.crushPct![q] * (t.isBoss ? 0.45 : 1);
+      applyDamage(S, t, dmg, g, { isCrit });
+      if (!t.dead) applyDamage(S, t, crush, g, { pure: true, silent: true });
+      if (!t.dead && Math.random() < E.stunC![q]) addStun(t, E.stunT![q]);
+    }
+    spawnRing(S, p.tx, p.ty, '#b599e6', 0.85, 0.24);
+  } else if (p.kind === 'diamond') {
+    if (t) {
+      applyDamage(S, t, dmg, g, { isCrit });
+      if (isCrit) spawnRing(S, p.tx, p.ty, '#ffffff', 0.95, 0.26);
+    }
+  }
+}
+
+export function freezeEndSnapshot(S: GameState, win: boolean): void {
+  const top = keptGems(S).sort((a, b) => b.dmg - a.dmg)[0];
+  S.endSnapshot = {
+    win,
+    diffName: ECO.diff[S.diff].name,
+    wave: S.wave,
+    maxSteps: S.maxSteps,
+    totalDmg: S.totalDmg,
+    miners: S.miners,
+    minerEffLv: S.minerEffLv,
+    legCount: S.legCount,
+    mythCount: S.mythCount,
+    eternalCount: S.eternalCount,
+    immortalCount: S.immortalCount,
+    topTowerName: top ? gemStat(S, top).name : '无',
+    earnedGold: S.earnedGold,
+  };
+}
+
+export function stepSim(S: GameState, dt: number): boolean {
+  let stateChanged = false;
+  S.time += dt;
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 28);
+  if (S.flashAlpha > 0) S.flashAlpha = Math.max(0, S.flashAlpha - dt * 1.6);
+  if (S.overdriveT > 0) S.overdriveT = Math.max(0, S.overdriveT - dt);
+  if (S.spellCd.overdrive > 0) S.spellCd.overdrive = Math.max(0, S.spellCd.overdrive - dt);
+  if (S.spellCd.orbital > 0) S.spellCd.orbital = Math.max(0, S.spellCd.orbital - dt);
+
+  const qSpeedMul = 1 + Math.min(2.2, S.minerEffLv * 0.04);
+  for (const d of S.quarryDrones) {
+    d.phase = (d.phase + d.speed * qSpeedMul * dt) % 1;
+    d.carrying = d.phase > 0.52;
+    if (d.phase > 0.44 && d.phase < 0.54) {
+      d.sparkT += dt;
+      if (d.sparkT > 0.16) {
+        d.sparkT = 0;
+        spawnShards(S, -4.0, d.lane, 0.3, S.minerEffLv >= 30 ? '#c490ff' : S.minerEffLv >= 10 ? '#8ff5ff' : '#f6d67a', 2);
+      }
+    }
+  }
+  stepDrones(S, dt);
+
+  for (let i = 0; i < CELLS; i++) {
+    const c = S.cells[i];
+    if (c?.type === 'GEM') {
+      if (c.dropAnim > 0) c.dropAnim = Math.max(0, c.dropAnim - dt * 4.5);
+      if (c.recoil > 0) c.recoil = Math.max(0, c.recoil - dt * 8);
+      c.spin += dt * (c.specId ? 0.95 : c.q >= 3 ? 0.55 : 0.18) * (S.overdriveT > 0 ? 1.8 : 1);
+    }
+  }
+
+  for (let i = S.beams.length - 1; i >= 0; i--) {
+    S.beams[i].life -= dt;
+    if (S.beams[i].life <= 0) S.beams.splice(i, 1);
+  }
+  for (let i = S.pillars.length - 1; i >= 0; i--) {
+    S.pillars[i].life -= dt;
+    if (S.pillars[i].life <= 0) S.pillars.splice(i, 1);
+  }
+  for (let i = S.runes.length - 1; i >= 0; i--) {
+    S.runes[i].life -= dt;
+    if (S.runes[i].life <= 0) S.runes.splice(i, 1);
+  }
+  for (let i = S.rings.length - 1; i >= 0; i--) {
+    S.rings[i].life -= dt;
+    if (S.rings[i].life <= 0) S.rings.splice(i, 1);
+  }
+  for (let i = S.decals.length - 1; i >= 0; i--) {
+    S.decals[i].life -= dt;
+    if (S.decals[i].life <= 0) S.decals.splice(i, 1);
+  }
+  for (let i = S.floats.length - 1; i >= 0; i--) {
+    const f = S.floats[i];
+    f.z += dt * 1.15;
+    f.life -= dt;
+    if (f.life <= 0) S.floats.splice(i, 1);
+  }
+  for (let i = S.shards.length - 1; i >= 0; i--) {
+    const p = S.shards[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.z = Math.max(0, p.z + p.vz * dt);
+    p.vz -= 7.5 * dt;
+    if (p.z <= 0.02) {
+      p.vx *= 0.65;
+      p.vy *= 0.65;
+      p.vz = Math.abs(p.vz) * 0.25;
+    }
+    p.life -= dt;
+    if (p.life <= 0) S.shards.splice(i, 1);
+  }
+
+  if (S.phase !== 'COMBAT') return false;
+
+  for (let i = S.zones.length - 1; i >= 0; i--) {
+    const z = S.zones[i];
+    z.life -= dt;
+    if (z.kind === 'storm' || z.kind === 'doomstorm') {
+      const isDoom = z.kind === 'doomstorm';
+      let near: EnemyUnit | null = null;
+      let bd = 99;
+      for (const e of S.enemies) {
+        if (!e.dead) {
+          const d = Math.hypot(e.x - z.x, e.y - z.y);
+          if (d < bd) {
+            bd = d;
+            near = e;
+          }
+        }
+      }
+      if (near && bd > 0.25) {
+        z.x += ((near.x - z.x) / bd) * Math.min(bd, 2.5 * dt);
+        z.y += ((near.y - z.y) / bd) * Math.min(bd, 2.5 * dt);
+      }
+      z.zapT = (z.zapT || 0) - dt;
+      if (z.zapT <= 0) {
+        z.zapT = isDoom ? 0.22 : 0.25;
+        const victims = S.enemies.filter(e => !e.dead && Math.hypot(e.x - z.x, e.y - z.y) <= z.r);
+        if (victims.length) {
+          Sound.stormZap();
+          for (let k = 0; k < Math.min(isDoom ? 2 : 1, victims.length); k++) {
+            const v = victims[(Math.random() * victims.length) | 0];
+            spawnBeam(S, {
+              x1: z.x + (Math.random() - 0.5) * 0.8,
+              y1: z.y + (Math.random() - 0.5) * 0.8,
+              z1: 2.35,
+              x2: v.x,
+              y2: v.y,
+              z2: v.fly ? 1.65 : 0.4,
+              col: isDoom ? '#ff5989' : '#85d6ff',
+              core: '#ffffff',
+              w: isDoom ? 2.5 : 2.0,
+              life: 0.16,
+              maxLife: 0.16,
+              jagged: true,
+            });
+            if (z.slow) addSlow(v, z.slow, 1.4);
+            if (z.stunT && Math.random() < 0.42) addStun(v, z.stunT);
+            if (z.mirrorPct) addMirror(v, z.mirrorPct, z.mirrorDur!, z.mirrorRad!, z.mirrorBase!, z.tower);
+            applyDamage(S, v, z.zapDmg || 50, z.tower, { pure: isDoom, silent: true });
+          }
+        }
+      }
+    } else {
+      for (const e of S.enemies) {
+        if (!e.dead && Math.hypot(e.x - z.x, e.y - z.y) <= z.r) {
+          if (z.slow) addSlow(e, z.slow, 0.35);
+          if (z.shred) addShred(S, e, z.shred, 1.5);
+          if (z.dps) applyDamage(S, e, z.dps * dt, z.tower, { pure: z.kind !== 'solar', silent: true });
+        }
+      }
+    }
+    if (z.life <= 0) {
+      if (z.implosion) {
+        spawnRing(S, z.x, z.y, z.kind === 'oblivion' ? '#d49eff' : '#8fd8ff', z.r * 1.25, 0.45);
+        spawnShards(S, z.x, z.y, 0.4, '#d9bdff', 14);
+        for (const e of S.enemies) {
+          if (!e.dead && Math.hypot(e.x - z.x, e.y - z.y) <= z.r * 1.15) {
+            applyDamage(S, e, z.implosion, z.tower, { pure: true, silent: true });
+          }
+        }
+      }
+      S.zones.splice(i, 1);
+    }
+  }
+
+  S.combatTime += dt;
+  while (S.queue.length && S.queue[0].t <= S.combatTime) spawnEnemy(S, S.queue.shift()!);
+  const pathCells = S.route!.cells;
+
+  for (let i = S.enemies.length - 1; i >= 0; i--) {
+    const e = S.enemies[i];
+    if (e.dead) {
+      S.enemies.splice(i, 1);
+      continue;
+    }
+    if (e.hitFlash > 0) e.hitFlash = Math.max(0, e.hitFlash - dt * 6.5);
+    if (e.slowT > 0) {
+      e.slowT -= dt;
+      if (e.slowT <= 0) e.slow = 0;
+    }
+    if (e.stunT > 0) e.stunT = Math.max(0, e.stunT - dt);
+    if (e.stunImmT > 0) e.stunImmT = Math.max(0, e.stunImmT - dt);
+    if (e.shredT > 0) {
+      e.shredT -= dt;
+      if (e.shredT <= 0) e.shred = 0;
+    }
+    if (e.ampT > 0) {
+      e.ampT -= dt;
+      if (e.ampT <= 0) e.amp = 0;
+    }
+    if (e.lunarT > 0) {
+      e.lunarT -= dt;
+      if (e.lunarT <= 0) e.lunarCrit = 0;
+    }
+    if (e.midasT > 0) {
+      e.midasT -= dt;
+      if (e.midasT <= 0) e.midasMult = 0;
+    }
+    if (e.bossCoinCd > 0) e.bossCoinCd = Math.max(0, e.bossCoinCd - dt);
+    if (e.eclipseT > 0) {
+      e.eclipseT -= dt;
+      if (e.eclipseT <= 0) e.eclipseStacks = 0;
+    }
+    if (e.rewindCd > 0) e.rewindCd -= dt;
+    if (e.kbCd > 0) e.kbCd -= dt;
+    if (e.mirrorMark) {
+      e.mirrorMark.t -= dt;
+      if (e.mirrorMark.t <= 0) detonateMirror(S, e);
+    }
+    if (e.dead) {
+      S.enemies.splice(i, 1);
+      continue;
+    }
+
+    if (e.regen && e.hp < e.maxHp) {
+      e.hp = Math.min(e.maxHp, e.hp + e.maxHp * 0.032 * (e.poisons.length > 0 ? 0.2 : 1) * dt);
+    }
+    if (e.burnT > 0) {
+      e.burnT -= dt;
+      applyDamage(S, e, e.burnDps * dt, e.burnTower, { pure: true, silent: true });
+      if (e.dead) {
+        S.enemies.splice(i, 1);
+        continue;
+      }
+    }
+    for (let p = e.poisons.length - 1; p >= 0; p--) {
+      const po = e.poisons[p];
+      applyDamage(S, e, po.dps * dt, po.tower, { pure: true, silent: true });
+      po.t -= dt;
+      if (po.t <= 0) e.poisons.splice(p, 1);
+      if (e.dead) break;
+    }
+    if (e.dead) {
+      S.enemies.splice(i, 1);
+      continue;
+    }
+
+    if (e.stunT <= 0) e.dist += e.speed * (1 - e.slow) * dt;
+    let leaked = false;
+    if (e.fly) {
+      if (e.dist >= AIR_SEG.len) leaked = true;
+      else {
+        let seg = 1;
+        while (seg < 3 && e.dist > AIR_SEG.cum[seg]) seg++;
+        const a = AIR_SEG.pts[seg - 1];
+        const b = AIR_SEG.pts[seg];
+        const f = (e.dist - AIR_SEG.cum[seg - 1]) / (AIR_SEG.cum[seg] - AIR_SEG.cum[seg - 1]);
+        e.x = a[0] + (b[0] - a[0]) * f;
+        e.y = a[1] + (b[1] - a[1]) * f;
+        e.ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+        e.left = AIR_SEG.len - e.dist;
+      }
+    } else {
+      const maxD = pathCells.length - 1;
+      if (e.dist >= maxD) leaked = true;
+      else {
+        const idx = e.dist | 0;
+        const frac = e.dist - idx;
+        const ca = pathCells[idx];
+        const cb = pathCells[idx + 1];
+        const ax = gxOf(ca) + 0.5;
+        const ay = gyOf(ca) + 0.5;
+        const bx = gxOf(cb) + 0.5;
+        const by = gyOf(cb) + 0.5;
+        e.x = ax + (bx - ax) * frac;
+        e.y = ay + (by - ay) * frac;
+        e.ang = Math.atan2(by - ay, bx - ax);
+        e.left = maxD - e.dist;
+      }
+    }
+
+    if (leaked) {
+      e.dead = true;
+      S.enemies.splice(i, 1);
+      const loss = e.isBoss ? Math.max(1, Math.ceil(e.leak * (e.hp / e.maxHp))) : e.leak;
+      S.lives = Math.max(0, S.lives - loss);
+      S.shake = Math.max(S.shake, e.isBoss ? 12 : 4);
+      Sound.leak();
+      spawnRing(S, WAY[3].x + 0.5, WAY[3].y + 0.5, '#e35d6a', 2.0, 0.45);
+      S.floats.push({
+        x: WAY[3].x + 0.5,
+        y: WAY[3].y + 0.5,
+        z: 1.0,
+        text: `−${loss} 命`,
+        col: '#ff8a94',
+        life: 1.0,
+        maxLife: 1.0,
+        big: true,
+      });
+      if (S.lives <= 0) {
+        S.phase = 'DEFEAT';
+        S.enemies = [];
+        S.queue = [];
+        S.shots = [];
+        S.zones = [];
+        Sound.end(false);
+        freezeEndSnapshot(S, false);
+        return true;
+      }
+    }
+  }
+
+  for (let i = 0; i < CELLS; i++) {
+    const g = S.cells[i];
+    if (!g || g.type !== 'GEM' || g.cand) continue;
+    if (g.cd > 0) g.cd -= dt;
+    if (g.cd <= 0 && S.enemies.length > 0 && fireTower(S, g)) {
+      g.cd = 1 / gemStat(S, g).rate;
+    }
+  }
+
+  for (let i = S.shots.length - 1; i >= 0; i--) {
+    const p = S.shots[i];
+    if (p.target && !p.target.dead) {
+      p.tx = p.target.x;
+      p.ty = p.target.y;
+      p.tz = p.target.fly ? 1.65 : 0.4;
+    }
+    const dx = p.tx - p.x;
+    const dy = p.ty - p.y;
+    const dz = p.tz - p.z;
+    const d = Math.hypot(dx, dy, dz);
+    const step = p.speed * dt;
+    if (d <= step) {
+      p.x = p.tx;
+      p.y = p.ty;
+      p.z = p.tz;
+      onShotImpact(S, p);
+      S.shots.splice(i, 1);
+    } else {
+      p.x += (dx / d) * step;
+      p.y += (dy / d) * step;
+      p.z += (dz / d) * step;
+    }
+  }
+
+  if (!S.queue.length && !S.enemies.length && S.phase === 'COMBAT') {
+    S.shots = [];
+    S.zones = [];
+    const totalInc = totalWaveClearIncome(S);
+    S.gold += totalInc;
+    S.earnedGold += totalInc;
+    let healSum = 0;
+    for (const t of keptGems(S)) {
+      if (t.specId && SPECIALS[t.specId].waveHeal) healSum += SPECIALS[t.specId].waveHeal!;
+    }
+    if (healSum > 0 && S.lives < ECO.maxLives) {
+      const before = S.lives;
+      S.lives = Math.min(ECO.maxLives, S.lives + healSum);
+      if (S.lives > before) {
+        S.floats.push({
+          x: WAY[3].x + 0.5,
+          y: WAY[3].y + 0.5,
+          z: 1.2,
+          text: `+${S.lives - before} 命`,
+          col: '#7efce8',
+          life: 1.3,
+          maxLife: 1.3,
+          big: true,
+        });
+      }
+    }
+    S.floats.push({
+      x: -2.5,
+      y: 11.5,
+      z: 1.2,
+      text: `+${fmtNum(totalInc)} 金`,
+      col: '#ffe294',
+      life: 1.35,
+      maxLife: 1.35,
+      big: true,
+    });
+    const mvp = keptGems(S)
+      .filter(g => g.waveDmg > 0)
+      .sort((a, b) => b.waveDmg - a.waveDmg)[0];
+    if (mvp) mvp.mvp = (mvp.mvp || 0) + 1;
+    Sound.clear();
+    if (S.wave === 20 && !S.endless) {
+      S.phase = 'VICTORY';
+      Sound.end(true);
+      freezeEndSnapshot(S, true);
+    } else {
+      pushToast(
+        S,
+        `第 ${S.wave} 波守住！+${fmtNum(totalInc)}金${healSum ? ` · 回+${healSum}命` : ''}${mvp ? ` · MVP【${gemStat(S, mvp).name}】累计+${mvp.mvp * 10}%` : ''}`,
+        'good',
+      );
+      S.wave++;
+      S.risk = 0;
+      newRoundSlots(S);
+    }
+    refreshAuras(S);
+    syncCombatDrones(S);
+    computeCoachAdvice(S);
+    stateChanged = true;
+  }
+
+  return stateChanged;
+}
