@@ -84,6 +84,7 @@ export function createGemObj(
     auraCrit: 0,
     auraCritDmg: 0,
     auraSources: 0,
+    locked: opts.locked ?? false,
   };
 }
 
@@ -402,11 +403,25 @@ export function autoPlaceBlueprint(S: GameState): boolean {
 
   if (placedCount > 0) {
     Sound.autoPlace(placedCount);
-    pushToast(
-      S,
-      bp ? `已按【${bp.name}】一键智能布阵！请选择保留 1 颗晶塔` : '已完成智能布阵！请选择保留 1 颗晶塔',
-      'good',
-    );
+    if (bp) {
+      let emptyLeft = 0;
+      let conflicts = 0;
+      for (const c of bp.order) {
+        const cell = S.cells[c];
+        if (cell === null) emptyLeft++;
+        else if (cell.type === 'GEM' && !cell.cand && !bp.towerSet.has(c)) conflicts++;
+      }
+      const progNote =
+        emptyLeft === 0
+          ? '（蓝图骨架已成型，现有高阶晶塔均已自动保护）'
+          : `（蓝图剩余 ${emptyLeft} 格${conflicts > 0 ? ` · ${conflicts} 处现有塔位自动跳过保护` : ''}）`;
+      pushToast(S, `已按【${bp.name}】智能落子 ${placedCount} 颗${progNote}，请选择保留 1 颗`, 'good');
+    } else {
+      pushToast(S, `已完成智能布阵（落子 ${placedCount} 颗）！请选择保留 1 颗晶塔`, 'good');
+    }
+  } else {
+    Sound.invalid();
+    pushToast(S, '当前无可用安全落子点，请检查路径或凿开冗余石墙', 'bad');
   }
   return placedCount > 0;
 }
@@ -732,8 +747,32 @@ export function armDirectForge(S: GameState, elem: ElementId, q: number): boolea
   return true;
 }
 
+export function toggleLockGem(S: GameState, g: GemCell): boolean {
+  if (g.cand) return false;
+  g.locked = !g.locked;
+  if (g.locked && S.confirmDemolishId === g.id) {
+    S.confirmDemolishId = null;
+  }
+  S.boardVersion++;
+  Sound.coin();
+  pushToast(
+    S,
+    g.locked
+      ? `🔒 已锁定【${gemStat(S, g).name}】，防止百波误拆误卖`
+      : `🔓 已解锁【${gemStat(S, g).name}】`,
+    g.locked ? 'good' : '',
+  );
+  return true;
+}
+
 export function demolishGem(S: GameState, g: GemCell): boolean {
   if (g.cand) return false;
+  if (g.locked) {
+    Sound.invalid();
+    S.confirmDemolishId = null;
+    pushToast(S, `🔒【${gemStat(S, g).name}】已开启锁定保护，请先解锁再拆除！`, 'bad');
+    return false;
+  }
   const refund = sellRefund(g);
   S.gold += refund;
   S.cells[g.c] = { type: 'WALL', c: g.c };

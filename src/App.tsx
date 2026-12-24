@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Camera,
   ChevronDown,
   ChevronUp,
@@ -7,12 +8,14 @@ import {
   Flame,
   Hammer,
   Heart,
+  Lock,
   Pause,
   Play,
   RotateCcw,
   Shield,
   Sparkles,
   Swords,
+  Unlock,
   Volume2,
   VolumeX,
   Zap,
@@ -66,12 +69,26 @@ import {
   sellRefund,
   starInfuseGem,
   startWave,
+  toggleLockGem,
   undoAction,
   undoAllPlaced,
   upgradeQuality,
 } from './sim/actions';
 import { computeCoachAdvice } from './sim/coach';
-import { PrismEngine, type CameraMode, type QualityMode } from './render3d/engine';
+import {
+  clearSave,
+  loadSaveMeta,
+  restoreSavedGame,
+  saveGame,
+  type SaveMeta,
+} from './sim/storage';
+import {
+  checkWebGLSupport,
+  PrismEngine,
+  type CameraMode,
+  type PerfStats,
+  type QualityMode,
+} from './render3d/engine';
 import { GemSvgIcon, PrismCrestLogo } from './ui/icons';
 
 function reqLabel(r: RecipeReq): string {
@@ -100,9 +117,14 @@ export default function App() {
   });
   const [tick, setTick] = useState(0);
   const [camMode, setCamMode] = useState<CameraMode>('diorama');
-  const [quality, setQuality] = useState<QualityMode>('ultra');
-  const [muted, setMuted] = useState(false);
+  const [quality, setQuality] = useState<QualityMode>('high');
+  const [muted, setMuted] = useState<boolean>(() => Sound.isMuted());
   const [visibleToastId, setVisibleToastId] = useState<number>(0);
+  const [saveMeta, setSaveMeta] = useState<SaveMeta | null>(() => loadSaveMeta());
+  const [webglError, setWebglError] = useState<string | null>(null);
+  const [contextLost, setContextLost] = useState(false);
+  const [showPerf, setShowPerf] = useState(false);
+  const [perfStats, setPerfStats] = useState<PerfStats>({ fps: 60, drawCalls: 0, triangles: 0 });
 
   const sync = useCallback(() => {
     setTick(t => t + 1);
@@ -118,6 +140,56 @@ export default function App() {
     }, 3200);
     return () => clearTimeout(timer);
   }, [S.toast?.id]);
+
+  // Global first-gesture Web Audio unlock
+  useEffect(() => {
+    const unlock = () => {
+      Sound.init();
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
+  // Auto-pause when switching browser tabs / minimizing window
+  useEffect(() => {
+    const onVis = () => {
+      if (document.hidden && started && !S.paused && S.phase === 'COMBAT') {
+        S.paused = true;
+        sync();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [started, S, sync]);
+
+  // Auto-save progress to localStorage on wave/phase/board changes + beforeunload
+  useEffect(() => {
+    if (!started) return;
+    if (S.phase === 'DEFEAT') {
+      clearSave();
+      setSaveMeta(null);
+      return;
+    }
+    if (S.phase === 'PLACE' || S.phase === 'PICK' || S.phase === 'READY' || S.phase === 'VICTORY') {
+      saveGame(S);
+      setSaveMeta(loadSaveMeta());
+    }
+  }, [started, S, S.phase, S.wave, S.boardVersion, S.gold, S.risk, S.activeBpId, tick]);
+
+  useEffect(() => {
+    if (!started) return;
+    const onBeforeUnload = () => {
+      if (S.phase !== 'DEFEAT') saveGame(S);
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [started, S]);
 
   // Keep body[data-state] synced for clean state transitions & testing
   useEffect(() => {
@@ -173,21 +245,34 @@ export default function App() {
   // Mount Three.js engine once outside React HUD re-renders
   useEffect(() => {
     if (!webglMountRef.current || !overlayCanvasRef.current) return;
-    const eng = new PrismEngine(webglMountRef.current, overlayCanvasRef.current, S, {
-      onCellClick: handleBoardClick,
-      onCancelForge: () => {
-        S.forgeMode = null;
-        computeCoachAdvice(S);
-        sync();
-      },
-      onHudSync: sync,
-    });
-    engineRef.current = eng;
-    eng.setTitleMode(!started);
-    return () => {
-      eng.dispose();
-      engineRef.current = null;
-    };
+    if (!checkWebGLSupport()) {
+      setWebglError('当前浏览器或设备未开启 WebGL 硬件加速，请启用 WebGL 后刷新页面。');
+      return;
+    }
+    try {
+      const eng = new PrismEngine(webglMountRef.current, overlayCanvasRef.current, S, {
+        onCellClick: handleBoardClick,
+        onCancelForge: () => {
+          S.forgeMode = null;
+          computeCoachAdvice(S);
+          sync();
+        },
+        onHudSync: sync,
+        onContextLost: lost => setContextLost(lost),
+        onPerfUpdate: stats => setPerfStats(stats),
+      });
+      engineRef.current = eng;
+      eng.setTitleMode(!started);
+      return () => {
+        eng.dispose();
+        engineRef.current = null;
+      };
+    } catch (err) {
+      setWebglError(
+        err instanceof Error ? `WebGL 3D 渲染初始化失败：${err.message}` : 'WebGL 3D 渲染初始化失败',
+      );
+      return undefined;
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -200,10 +285,29 @@ export default function App() {
     (e?: React.MouseEvent<HTMLButtonElement>) => {
       e?.currentTarget.blur();
       Sound.init();
+      initGame(S, S.diff);
+      saveGame(S);
+      setSaveMeta(loadSaveMeta());
       setStarted(true);
       sync();
     },
-    [sync],
+    [S, sync],
+  );
+
+  const handleContinueSave = useCallback(
+    (e?: React.MouseEvent<HTMLButtonElement>) => {
+      e?.currentTarget.blur();
+      Sound.init();
+      if (restoreSavedGame(S)) {
+        setStarted(true);
+        sync();
+      } else {
+        clearSave();
+        setSaveMeta(null);
+        handleStartGame();
+      }
+    },
+    [S, sync, handleStartGame],
   );
 
   // Keyboard shortcuts
@@ -338,7 +442,7 @@ export default function App() {
       {started && (
       <header className="topbar">
         <div className="topbar-group">
-          <div className="flex items-center gap-2 pr-1">
+          <div className="flex items-center gap-2 pr-1 shrink-0 whitespace-nowrap">
             <PrismCrestLogo size={26} />
             <div className="leading-tight">
               <div className="text-[13px] font-extrabold tracking-wide text-[#fff0be]">
@@ -388,16 +492,33 @@ export default function App() {
             <Swords className="w-3.5 h-3.5 text-[#c89eff]" />
             <span className="tabular text-[#e2ccff]">{fmtNum(S.totalDmg)}</span>
           </div>
+
+          {S.risk > 0 && (
+            <button
+              type="button"
+              className="stat-chip cursor-pointer shrink-0 whitespace-nowrap border-[rgba(255,148,108,0.55)] bg-[rgba(88,28,24,0.75)] text-[#ffd18f]"
+              title="波次赏金风险（跨波次保持，点击前往经济面板调整）"
+              onClick={() => {
+                S.activeTab = 'economy';
+                sync();
+              }}
+            >
+              <span>🎲 {ECO.risks[S.risk].name}</span>
+              <span className="tabular text-[10px] text-[#ff9aa8]">
+                ×{ECO.risks[S.risk].goldMult}
+              </span>
+            </button>
+          )}
         </div>
 
         <div className="topbar-group">
           {/* Difficulty Selector */}
-          <div className="flex items-center bg-[#12192d] border border-[rgba(154,174,214,0.2)] rounded-md p-0.5">
+          <div className="flex items-center shrink-0 bg-[#12192d] border border-[rgba(154,174,214,0.2)] rounded-md p-0.5">
             {ECO.diff.map((d, idx) => (
               <button
                 key={d.name}
                 type="button"
-                className={`px-2 py-0.5 text-[11px] font-bold rounded cursor-pointer border-0 ${
+                className={`px-1.5 py-0.5 text-[11px] font-bold rounded cursor-pointer border-0 whitespace-nowrap ${
                   S.diff === idx
                     ? 'bg-[#e2b85c] text-[#161004]'
                     : 'bg-transparent text-[#9aa7c4] hover:text-white'
@@ -458,18 +579,33 @@ export default function App() {
             复位 (C)
           </button>
 
-          {/* Quality Mode Toggle */}
+          {/* Quality Mode Toggle (High / Medium / Low) */}
           <button
             type="button"
-            className={`btn-ui ${quality === 'ultra' ? 'btn-active' : ''}`}
-            title="切换画质（极致辉光 / 流畅模式）"
+            className={`btn-ui ${quality === 'high' ? 'btn-active' : ''}`}
+            title="切换画质档位（高：辉光+阴影+高DPR / 中：阴影+中DPR / 低：极速流畅）"
             onClick={() => {
-              const next: QualityMode = quality === 'ultra' ? 'smooth' : 'ultra';
+              const next: QualityMode =
+                quality === 'high' ? 'medium' : quality === 'medium' ? 'low' : 'high';
               setQuality(next);
               engineRef.current?.setQuality(next);
             }}
           >
-            画质：{quality === 'ultra' ? '极致' : '流畅'}
+            画质：{quality === 'high' ? '高' : quality === 'medium' ? '中' : '低'}
+          </button>
+
+          {/* Optional FPS / DrawCalls Performance Monitor */}
+          <button
+            type="button"
+            className={`btn-ui ${showPerf ? 'btn-active' : ''}`}
+            title="切换 FPS / DrawCalls 性能监控"
+            onClick={() => {
+              const next = !showPerf;
+              setShowPerf(next);
+              engineRef.current?.setPerfMonitor(next);
+            }}
+          >
+            <Activity className="w-3.5 h-3.5" />
           </button>
 
           <button
@@ -515,6 +651,42 @@ export default function App() {
           <div className="stage-viewport">
             <div ref={webglMountRef} className="webgl-mount" />
             <canvas ref={overlayCanvasRef} className="overlay-2d" />
+
+            {webglError && (
+              <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#090d1a]/95 p-6 text-center">
+                <div className="max-w-sm rounded-xl border border-[rgba(235,198,118,0.45)] bg-[#11182c] p-5">
+                  <div className="text-base font-extrabold text-[#ffe49e] mb-2">
+                    3D 渲染暂不可用
+                  </div>
+                  <div className="text-xs text-[#9eb0d4] leading-relaxed mb-4">{webglError}</div>
+                  <button
+                    type="button"
+                    className="btn-ui btn-gold px-4 py-1.5 text-xs"
+                    onClick={() => window.location.reload()}
+                  >
+                    刷新重试
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {contextLost && !webglError && (
+              <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#090d1a]/88 p-4 text-center">
+                <div className="rounded-xl border border-[#f0c96e]/50 bg-[#121a30] px-5 py-4">
+                  <div className="text-sm font-bold text-[#ffe599]">显卡上下文已暂停，正在恢复…</div>
+                  <div className="text-[11px] text-[#9aa7c4] mt-1">
+                    对局已自动存档，如未恢复可点击刷新继续
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {started && showPerf && (
+              <div className="perf-badge tabular">
+                {perfStats.fps} FPS · {perfStats.drawCalls} DC ·{' '}
+                {(perfStats.triangles / 1000).toFixed(1)}k Tri
+              </div>
+            )}
 
             {/* Floating Toast */}
             {started && S.toast && visibleToastId === S.toast.id && (
@@ -651,8 +823,26 @@ export default function App() {
                       })}
                     </div>
 
-                    <div className="text-[10px] text-[#8392b0] pt-1 border-t border-[rgba(154,174,214,0.14)]">
-                      右键旋转 · 滚轮缩放 · 中键平移 · 悬停预览 3D 全息石墙
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9.5px] text-[#9eb0d4] pt-1 border-t border-[rgba(154,174,214,0.14)]">
+                      <span className="inline-flex items-center gap-1">
+                        <span className="inline-block w-2 h-2 rounded-xs bg-[#47d7ff]" />
+                        空墙
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="inline-block w-2 h-2 rounded-xs bg-[#ffe070]" />
+                        ★主塔
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="inline-block w-2 h-2 rounded-xs bg-[#4ee89e]" />
+                        可复用
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="inline-block w-2 h-2 rounded-xs bg-[#ff5470]" />
+                        冲突跳过
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-[#8392b0]">
+                      右键旋转 · 滚轮缩放 · 中键平移 · 悬停预览 3D 全息
                     </div>
                   </div>
                 )}
@@ -935,14 +1125,29 @@ export default function App() {
                   const st = gemStat(S, selG);
                   const starCost = ECO.starCost(st.tier, selG.star || 0);
                   const aura = towerAuraInfo(selG);
+                  const readyFusions = !selG.cand
+                    ? ALL_SPEC_IDS.filter(sid => {
+                        const m = matchRecipe(S, sid);
+                        return !!m && m.gems.some(cell => cell.id === selG.id);
+                      })
+                    : [];
                   return (
                     <div className="flex flex-col gap-2">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           <GemSvgIcon elem={selG.elem} specId={selG.specId} size={28} />
                           <div className="min-w-0">
-                            <div className="text-[13px] font-extrabold text-[#fff4cf] truncate">
-                              {st.name}
+                            <div className="text-[13px] font-extrabold text-[#fff4cf] truncate flex items-center gap-1">
+                              <span className="truncate">{st.name}</span>
+                              {selG.locked && (
+                                <span
+                                  className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-[#2d2514] border border-[#f0c96e]/60 text-[9px] font-bold text-[#ffe599] shrink-0"
+                                  title="已锁定，防误卖"
+                                >
+                                  <Lock className="w-2.5 h-2.5" />
+                                  已锁
+                                </span>
+                              )}
                             </div>
                             <div className="text-[10px] text-[#9aa7c4] flex items-center gap-1.5">
                               <span>{coordLabel(selG.c)}</span>
@@ -994,6 +1199,35 @@ export default function App() {
                         </div>
                       )}
 
+                      {readyFusions.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 bg-[#192039] border border-[#6be8ff]/35 rounded px-2 py-1.5">
+                          <span className="text-[10px] font-bold text-[#9beeff]">可一键合成:</span>
+                          {readyFusions.map(sid => {
+                            const sp = SPECIALS[sid];
+                            return (
+                              <button
+                                key={sid}
+                                type="button"
+                                className="btn-ui btn-emerald text-[10px] py-0.5 px-2"
+                                onMouseEnter={() => {
+                                  S.hoverSpecId = sid;
+                                }}
+                                onMouseLeave={() => {
+                                  if (S.hoverSpecId === sid) S.hoverSpecId = null;
+                                }}
+                                onClick={() => {
+                                  S.hoverSpecId = null;
+                                  fuseSpecial(S, sid);
+                                  sync();
+                                }}
+                              >
+                                ✨ {sp.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
                       {!selG.cand && (
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
@@ -1037,10 +1271,37 @@ export default function App() {
 
                           <button
                             type="button"
+                            className={`btn-ui text-[11px] py-1 px-2 ${
+                              selG.locked ? 'btn-gold' : ''
+                            }`}
+                            title={selG.locked ? '解除锁定' : '锁定高阶胚子塔防误卖'}
+                            onClick={() => {
+                              toggleLockGem(S, selG);
+                              sync();
+                            }}
+                          >
+                            {selG.locked ? (
+                              <>
+                                <Lock className="w-3 h-3" />
+                                已锁
+                              </>
+                            ) : (
+                              <>
+                                <Unlock className="w-3 h-3" />
+                                锁定
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
                             className={`btn-ui text-[11px] py-1 px-2 ml-auto ${
                               S.confirmDemolishId === selG.id ? 'btn-crimson' : ''
                             }`}
+                            disabled={!!selG.locked}
+                            title={selG.locked ? '塔已锁定，请先解锁再拆除' : '拆除并返还部分金币'}
                             onClick={() => {
+                              if (selG.locked) return;
                               if (S.confirmDemolishId === selG.id) {
                                 demolishGem(S, selG);
                               } else {
@@ -1175,6 +1436,12 @@ export default function App() {
                         borderColor: ready ? tierCol : 'rgba(154,174,214,0.16)',
                         boxShadow: ready ? `0 0 12px ${tierCol}33` : undefined,
                       }}
+                      onMouseEnter={() => {
+                        S.hoverSpecId = id;
+                      }}
+                      onMouseLeave={() => {
+                        if (S.hoverSpecId === id) S.hoverSpecId = null;
+                      }}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
@@ -1202,6 +1469,7 @@ export default function App() {
                             type="button"
                             className="btn-ui btn-gold text-[11px] py-1 px-2.5 shrink-0"
                             onClick={() => {
+                              S.hoverSpecId = null;
                               fuseSpecial(S, id, selG);
                               sync();
                             }}
@@ -1329,9 +1597,12 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Risk Mode */}
+                {/* Risk Mode (Persists across waves until manually changed) */}
                 <div className="rounded-lg p-2.5 bg-[#141c33] border border-[rgba(154,174,214,0.2)]">
-                  <div className="text-xs font-bold text-[#ffe599] mb-1.5">🎲 波次赏金风险</div>
+                  <div className="flex items-center justify-between text-xs font-bold text-[#ffe599] mb-1.5">
+                    <span>🎲 波次赏金风险</span>
+                    <span className="text-[10px] font-normal text-[#8ef2ff]">跨波次保持</span>
+                  </div>
                   <div className="grid grid-cols-3 gap-1.5">
                     {ECO.risks.map((rk, i) => (
                       <button
@@ -1583,16 +1854,37 @@ export default function App() {
           </div>
 
           <div className="flex flex-col items-center gap-3">
-            <button
-              type="button"
-              data-start="true"
-              className="title-cta"
-              onClick={handleStartGame}
-            >
-              开启圣坛防线
-            </button>
+            {saveMeta ? (
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  data-continue="true"
+                  className="title-cta"
+                  onClick={handleContinueSave}
+                >
+                  继续上次征程（第 {saveMeta.wave} 波 · {saveMeta.diffName}）
+                </button>
+                <button
+                  type="button"
+                  data-start="true"
+                  className="title-cta-secondary"
+                  onClick={handleStartGame}
+                >
+                  开启新防线
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                data-start="true"
+                className="title-cta"
+                onClick={handleStartGame}
+              >
+                开启圣坛防线
+              </button>
+            )}
             <div className="text-xs text-[#c7d4ef] tracking-wider">
-              23×23 浮空迷宫 · 8 套斜阵蓝图 · 36 座四阶神塔 · 百波无尽泰坦
+              23×23 浮空迷宫 · 8 套斜阵蓝图 · 36 座四阶神塔 · 百波无尽自动存档
             </div>
           </div>
         </div>

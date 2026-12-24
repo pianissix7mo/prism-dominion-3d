@@ -40,6 +40,7 @@ export interface GemCell {
   auraCrit: number;
   auraCritDmg: number;
   auraSources: number;
+  locked?: boolean;
 }
 
 export type BoardCell = WallCell | GemCell | null;

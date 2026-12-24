@@ -19,6 +19,26 @@ interface WaterfallMist {
   phase: number;
 }
 
+export type SkyThemeId = 'normal' | 'fly' | 'boss' | 'frost' | 'void';
+
+const CLOUD_TINTS: Record<SkyThemeId, THREE.Color> = {
+  normal: new THREE.Color('#27335e'),
+  fly: new THREE.Color('#193a52'),
+  boss: new THREE.Color('#471828'),
+  frost: new THREE.Color('#19364f'),
+  void: new THREE.Color('#24143e'),
+};
+
+const CLOUD_ACCENTS: Record<SkyThemeId, THREE.Color> = {
+  normal: new THREE.Color('#9c7848'),
+  fly: new THREE.Color('#66d4f0'),
+  boss: new THREE.Color('#d4425c'),
+  frost: new THREE.Color('#8ee6ff'),
+  void: new THREE.Color('#a46eff'),
+};
+
+const STARDUST_COUNT = 280;
+
 export class FloatingIsland {
   readonly group = new THREE.Group();
   private geometries: THREE.BufferGeometry[] = [];
@@ -35,6 +55,7 @@ export class FloatingIsland {
   private oreMeshes: THREE.Mesh[] = [];
   private currentOreTier = -1;
   private stardust: THREE.Points;
+  private particleDensity = 1;
 
   constructor(private mats: MaterialPool) {
     this.bridgeFlowMat = mats.createRuneBridgeFlowShader();
@@ -449,7 +470,7 @@ export class FloatingIsland {
   }
 
   private buildStardust(): THREE.Points {
-    const count = 280;
+    const count = STARDUST_COUNT;
     const positions = new Float32Array(count * 3);
     const colors = new Float32Array(count * 3);
     const colA = new THREE.Color('#ffe29c');
@@ -488,11 +509,21 @@ export class FloatingIsland {
     return pts;
   }
 
+  setParticleDensity(factor: number): void {
+    this.particleDensity = Math.max(0.15, Math.min(1, factor));
+    const drawCount = Math.max(24, Math.floor(STARDUST_COUNT * this.particleDensity));
+    this.stardust.geometry.setDrawRange(0, drawCount);
+    const showMist = this.particleDensity >= 0.4;
+    for (let i = 0; i < this.mistPuffs.length; i++) {
+      this.mistPuffs[i].mesh.visible = showMist && (this.particleDensity >= 0.8 || i % 2 === 0);
+    }
+  }
+
   update(
     time: number,
     dt: number,
     minerEffLv: number,
-    waveTheme: 'normal' | 'fly' | 'boss',
+    waveTheme: SkyThemeId,
   ): void {
     // 1. Evolve ore vein material tier visually as miner efficiency rises
     const oreTier = minerEffLv >= 30 ? 2 : minerEffLv >= 10 ? 1 : 0;
@@ -534,30 +565,24 @@ export class FloatingIsland {
     // 5. Update custom GLSL uniforms
     this.bridgeFlowMat.uniforms.uTime.value = time;
     for (const wm of this.waterfallMats) wm.uniforms.uTime.value = time;
-    for (const mp of this.mistPuffs) {
-      const cyc = (time * 0.45 + mp.phase) % 1;
-      mp.mesh.position.y = mp.baseY + cyc * 1.6;
-      const sc = 0.65 + Math.sin(cyc * Math.PI) * 0.7;
-      mp.mesh.scale.setScalar(sc);
+    if (this.particleDensity >= 0.4) {
+      for (const mp of this.mistPuffs) {
+        if (!mp.mesh.visible) continue;
+        const cyc = (time * 0.45 + mp.phase) % 1;
+        mp.mesh.position.y = mp.baseY + cyc * 1.6;
+        const sc = 0.65 + Math.sin(cyc * Math.PI) * 0.7;
+        mp.mesh.scale.setScalar(sc);
+      }
     }
 
-    // Smoothly shift abyss cloud tint based on wave theme
-    const tgtTint =
-      waveTheme === 'boss'
-        ? new THREE.Color('#471828')
-        : waveTheme === 'fly'
-          ? new THREE.Color('#193a52')
-          : new THREE.Color('#27335e');
-    const tgtAcc =
-      waveTheme === 'boss'
-        ? new THREE.Color('#d4425c')
-        : waveTheme === 'fly'
-          ? new THREE.Color('#66d4f0')
-          : new THREE.Color('#9c7848');
+    // Smoothly shift abyss cloud tint based on wave theme (zero per-frame allocations)
+    const tgtTint = CLOUD_TINTS[waveTheme];
+    const tgtAcc = CLOUD_ACCENTS[waveTheme];
+    const cloudLerp = 1 - Math.exp(-1.8 * dt);
     for (const cm of this.cloudMats) {
       cm.uniforms.uTime.value = time;
-      cm.uniforms.uTint.value.lerp(tgtTint, Math.min(1, dt * 1.5));
-      cm.uniforms.uAccent.value.lerp(tgtAcc, Math.min(1, dt * 1.5));
+      cm.uniforms.uTint.value.lerp(tgtTint, cloudLerp);
+      cm.uniforms.uAccent.value.lerp(tgtAcc, cloudLerp);
     }
 
     this.stardust.rotation.y = time * 0.02;

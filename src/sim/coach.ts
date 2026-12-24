@@ -119,7 +119,7 @@ export function computeCoachAdvice(S: GameState): void {
     adv.bestTowerCov = bestCov;
 
     if (bp) {
-      adv.text = `已选【${bp.name}】！点击上方「⚡ 一键摆满 (A)」自动主力放 ★、其余砌墙。`;
+      adv.text = `已选【${bp.name}】！点击下方「⚡ 一键摆满 (A)」自动主力放 ★、其余砌墙。`;
     } else {
       adv.text = `自由摆阵：点 ${coordLabel(adv.bestWallCell >= 0 ? adv.bestWallCell : Math.max(0, bestTC))} 拉长路径 +${adv.bestWallDelta} 步，或按 A 智能摆满。`;
     }

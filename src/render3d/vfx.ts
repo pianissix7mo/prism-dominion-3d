@@ -3,11 +3,17 @@ import { AIR_SEG, gridToWorldX, gridToWorldZ, gxOf, gyOf } from '../data/constan
 import type { GameState } from '../sim/state';
 import type { MaterialPool } from './materials';
 
-const MAX_BEAMS = 80;
-const MAX_PILLARS = 24;
-const MAX_RINGS = 48;
-const MAX_DECALS = 36;
+const MAX_BEAMS = 96;
+const MAX_PILLARS = 32;
+const MAX_RINGS = 64;
+const MAX_DECALS = 48;
 const MAX_ZONES = 12;
+
+const COL_ROUTE_NORMAL = new THREE.Color(0xf6d478);
+const COL_ROUTE_DARK = new THREE.Color(0xffe699);
+const COL_DECAL_FROST = new THREE.Color(0x3ba8e6);
+const COL_DECAL_ACID = new THREE.Color(0x7942cc);
+const COL_DECAL_SCORCH = new THREE.Color(0x6e2712);
 
 export class VfxRenderer {
   readonly group = new THREE.Group();
@@ -23,10 +29,12 @@ export class VfxRenderer {
   private airTrackLine: THREE.Line;
   private airTrackMat: THREE.LineBasicMaterial;
 
-  private beamPool: THREE.Mesh[] = [];
-  private pillarPool: THREE.Mesh[] = [];
-  private ringPool: THREE.Mesh[] = [];
-  private decalPool: THREE.Mesh[] = [];
+  // Batched InstancedMesh pools (4 draw calls total instead of 188+)
+  private beamMesh: THREE.InstancedMesh;
+  private pillarMesh: THREE.InstancedMesh;
+  private ringMesh: THREE.InstancedMesh;
+  private decalMesh: THREE.InstancedMesh;
+
   private zonePool: {
     group: THREE.Group;
     vortexMesh: THREE.Mesh;
@@ -39,6 +47,9 @@ export class VfxRenderer {
     cloudMat: THREE.MeshStandardMaterial;
   }[] = [];
 
+  // Reusable scratch objects (zero per-frame GC allocations)
+  private dummy = new THREE.Object3D();
+  private tmpColor = new THREE.Color();
   private upVec = new THREE.Vector3(0, 1, 0);
   private vA = new THREE.Vector3();
   private vB = new THREE.Vector3();
@@ -50,15 +61,15 @@ export class VfxRenderer {
       new THREE.LineBasicMaterial({
         color: 0xf6d478,
         transparent: true,
-        opacity: 0.75,
+        opacity: 0.78,
       }),
     );
     this.routePulseMat = this.trackMat(
       new THREE.PointsMaterial({
         color: 0xfff0b3,
-        size: 0.24,
+        size: 0.26,
         transparent: true,
-        opacity: 0.9,
+        opacity: 0.92,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       }),
@@ -78,81 +89,78 @@ export class VfxRenderer {
     this.airTrackLine = new THREE.Line(airGeo, this.airTrackMat);
     this.group.add(this.airTrackLine);
 
+    // 1. Batched Laser / Lightning Beams -> 1 Draw Call
     const beamGeo = this.trackGeo(new THREE.CylinderGeometry(0.055, 0.055, 1, 6, 1, true));
-    for (let i = 0; i < MAX_BEAMS; i++) {
-      const m = this.trackMat(
-        new THREE.MeshBasicMaterial({
-          color: 0xffffff,
-          transparent: true,
-          opacity: 0.9,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-          toneMapped: false,
-        }),
-      );
-      const mesh = new THREE.Mesh(beamGeo, m);
-      mesh.visible = false;
-      this.group.add(mesh);
-      this.beamPool.push(mesh);
-    }
+    const beamMat = this.trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    this.beamMesh = new THREE.InstancedMesh(beamGeo, beamMat, MAX_BEAMS);
+    this.beamMesh.frustumCulled = false;
+    this.beamMesh.count = 0;
+    this.group.add(this.beamMesh);
 
+    // 2. Batched Sky Pillars -> 1 Draw Call
     const pilGeo = this.trackGeo(new THREE.CylinderGeometry(0.42, 0.52, 16, 12, 1, true));
     pilGeo.translate(0, 8, 0);
-    for (let i = 0; i < MAX_PILLARS; i++) {
-      const m = this.trackMat(
-        new THREE.MeshBasicMaterial({
-          color: 0xffffff,
-          transparent: true,
-          opacity: 0.65,
-          side: THREE.DoubleSide,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-          toneMapped: false,
-        }),
-      );
-      const mesh = new THREE.Mesh(pilGeo, m);
-      mesh.visible = false;
-      this.group.add(mesh);
-      this.pillarPool.push(mesh);
-    }
+    const pilMat = this.trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.72,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    this.pillarMesh = new THREE.InstancedMesh(pilGeo, pilMat, MAX_PILLARS);
+    this.pillarMesh.frustumCulled = false;
+    this.pillarMesh.count = 0;
+    this.group.add(this.pillarMesh);
 
+    // 3. Batched Shockwave Rings & Arcane Runes -> 1 Draw Call
     const ringGeo = this.trackGeo(new THREE.RingGeometry(0.84, 1.0, 28));
     ringGeo.rotateX(-Math.PI / 2);
-    for (let i = 0; i < MAX_RINGS; i++) {
-      const m = this.trackMat(
-        new THREE.MeshBasicMaterial({
-          color: 0xffffff,
-          transparent: true,
-          opacity: 0.85,
-          side: THREE.DoubleSide,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-          toneMapped: false,
-        }),
-      );
-      const mesh = new THREE.Mesh(ringGeo, m);
-      mesh.visible = false;
-      this.group.add(mesh);
-      this.ringPool.push(mesh);
-    }
+    const ringMat = this.trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.88,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    this.ringMesh = new THREE.InstancedMesh(ringGeo, ringMat, MAX_RINGS);
+    this.ringMesh.frustumCulled = false;
+    this.ringMesh.count = 0;
+    this.group.add(this.ringMesh);
 
+    // 4. Batched Ground Decals (Scorch / Frost / Acid) -> 1 Draw Call
     const decGeo = this.trackGeo(new THREE.CircleGeometry(1, 20));
     decGeo.rotateX(-Math.PI / 2);
-    for (let i = 0; i < MAX_DECALS; i++) {
-      const m = this.trackMat(
-        new THREE.MeshBasicMaterial({
-          color: 0x331100,
-          transparent: true,
-          opacity: 0.35,
-          depthWrite: false,
-        }),
-      );
-      const mesh = new THREE.Mesh(decGeo, m);
-      mesh.visible = false;
-      this.group.add(mesh);
-      this.decalPool.push(mesh);
-    }
+    const decMat = this.trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.34,
+        depthWrite: false,
+      }),
+    );
+    this.decalMesh = new THREE.InstancedMesh(decGeo, decMat, MAX_DECALS);
+    this.decalMesh.frustumCulled = false;
+    this.decalMesh.count = 0;
+    this.group.add(this.decalMesh);
 
+    // 5. Persistent Area Zones (Vortex / Solar / Timewarp / Storm Clouds)
     const zonePlane = this.trackGeo(new THREE.PlaneGeometry(2, 2));
     zonePlane.rotateX(-Math.PI / 2);
     const puffGeo = this.trackGeo(new THREE.IcosahedronGeometry(0.55, 1));
@@ -255,96 +263,122 @@ export class VfxRenderer {
     this.group.add(this.routePulseMesh);
   }
 
-  update(S: GameState, time: number, isFlyWave: boolean): void {
+  update(S: GameState, time: number, isFlyWave: boolean, darkTheme = false): void {
     if (S.boardVersion !== this.lastRouteVersion) {
       this.rebuildRouteVisual(S);
       this.lastRouteVersion = S.boardVersion;
     }
-    this.routeMat.opacity = 0.54 + Math.sin(time * 2.5) * 0.16;
-    this.airTrackMat.opacity = isFlyWave ? 0.72 + Math.sin(time * 4) * 0.16 : 0.12;
+    // Keep route crystal-clear under dark boss / void / frost weather themes
+    this.routeMat.color.copy(darkTheme ? COL_ROUTE_DARK : COL_ROUTE_NORMAL);
+    this.routeMat.opacity = (darkTheme ? 0.72 : 0.56) + Math.sin(time * 2.5) * 0.16;
+    this.routePulseMat.opacity = darkTheme ? 0.98 : 0.86;
+    this.airTrackMat.opacity = isFlyWave ? 0.74 + Math.sin(time * 4) * 0.16 : 0.12;
 
-    for (let i = 0; i < MAX_BEAMS; i++) {
-      const mesh = this.beamPool[i];
+    // 1. Batched Beams
+    let bCount = 0;
+    for (let i = 0; i < S.beams.length && bCount < MAX_BEAMS; i++) {
       const b = S.beams[i];
-      if (!b) {
-        mesh.visible = false;
-        continue;
-      }
-      mesh.visible = true;
       this.vA.set(gridToWorldX(b.x1), Math.max(0.15, b.z1), gridToWorldZ(b.y1));
       this.vB.set(gridToWorldX(b.x2), Math.max(0.15, b.z2), gridToWorldZ(b.y2));
       this.vDir.subVectors(this.vB, this.vA);
       const len = Math.max(0.05, this.vDir.length());
-      mesh.position.addVectors(this.vA, this.vB).multiplyScalar(0.5);
-      mesh.quaternion.setFromUnitVectors(this.upVec, this.vDir.normalize());
+      this.dummy.position.addVectors(this.vA, this.vB).multiplyScalar(0.5);
+      this.dummy.quaternion.setFromUnitVectors(this.upVec, this.vDir.normalize());
       const frac = Math.max(0, b.life / b.maxLife);
       const rad = Math.max(0.5, b.w * 0.42) * (0.45 + frac * 0.55);
-      mesh.scale.set(rad, len, rad);
-      const mat = mesh.material as THREE.MeshBasicMaterial;
-      mat.color.set(b.col);
-      mat.opacity = frac * 0.92;
+      this.dummy.scale.set(rad, len, rad);
+      this.dummy.updateMatrix();
+      this.beamMesh.setMatrixAt(bCount, this.dummy.matrix);
+      // Additive blending naturally fades brightness to transparent as color approaches 0
+      this.tmpColor.set(b.col).multiplyScalar(frac);
+      this.beamMesh.setColorAt(bCount, this.tmpColor);
+      bCount++;
+    }
+    this.beamMesh.count = bCount;
+    if (bCount > 0) {
+      this.beamMesh.instanceMatrix.needsUpdate = true;
+      if (this.beamMesh.instanceColor) this.beamMesh.instanceColor.needsUpdate = true;
     }
 
-    for (let i = 0; i < MAX_PILLARS; i++) {
-      const mesh = this.pillarPool[i];
+    // 2. Batched Sky Pillars
+    let pCount = 0;
+    this.dummy.rotation.set(0, 0, 0);
+    for (let i = 0; i < S.pillars.length && pCount < MAX_PILLARS; i++) {
       const p = S.pillars[i];
-      if (!p) {
-        mesh.visible = false;
-        continue;
-      }
-      mesh.visible = true;
       const frac = Math.max(0, p.life / p.maxLife);
-      mesh.position.set(gridToWorldX(p.x), 0.04, gridToWorldZ(p.y));
+      this.dummy.position.set(gridToWorldX(p.x), 0.04, gridToWorldZ(p.y));
       const r = p.width * (0.65 + (1 - frac) * 0.55);
-      mesh.scale.set(r, 1, r);
-      const mat = mesh.material as THREE.MeshBasicMaterial;
-      mat.color.set(p.col);
-      mat.opacity = frac * 0.72;
+      this.dummy.scale.set(r, 1, r);
+      this.dummy.updateMatrix();
+      this.pillarMesh.setMatrixAt(pCount, this.dummy.matrix);
+      this.tmpColor.set(p.col).multiplyScalar(frac);
+      this.pillarMesh.setColorAt(pCount, this.tmpColor);
+      pCount++;
+    }
+    this.pillarMesh.count = pCount;
+    if (pCount > 0) {
+      this.pillarMesh.instanceMatrix.needsUpdate = true;
+      if (this.pillarMesh.instanceColor) this.pillarMesh.instanceColor.needsUpdate = true;
     }
 
-    let rIdx = 0;
-    for (let i = 0; i < S.rings.length && rIdx < MAX_RINGS; i++, rIdx++) {
-      const mesh = this.ringPool[rIdx];
+    // 3. Batched Shockwave Rings + Runes
+    let rCount = 0;
+    for (let i = 0; i < S.rings.length && rCount < MAX_RINGS; i++) {
       const r = S.rings[i];
-      mesh.visible = true;
       const prog = 1 - Math.max(0, r.life / r.maxLife);
       const rad = Math.max(0.2, r.maxR * (0.25 + prog * 0.75));
-      mesh.position.set(gridToWorldX(r.x), 0.08, gridToWorldZ(r.y));
-      mesh.scale.set(rad, 1, rad);
-      const mat = mesh.material as THREE.MeshBasicMaterial;
-      mat.color.set(r.col);
-      mat.opacity = (1 - prog) * 0.85;
+      this.dummy.position.set(gridToWorldX(r.x), 0.08, gridToWorldZ(r.y));
+      this.dummy.scale.set(rad, 1, rad);
+      this.dummy.updateMatrix();
+      this.ringMesh.setMatrixAt(rCount, this.dummy.matrix);
+      this.tmpColor.set(r.col).multiplyScalar(1 - prog);
+      this.ringMesh.setColorAt(rCount, this.tmpColor);
+      rCount++;
     }
-    for (let i = 0; i < S.runes.length && rIdx < MAX_RINGS; i++, rIdx++) {
-      const mesh = this.ringPool[rIdx];
+    for (let i = 0; i < S.runes.length && rCount < MAX_RINGS; i++) {
       const rn = S.runes[i];
-      mesh.visible = true;
       const frac = Math.max(0, rn.life / rn.maxLife);
-      mesh.position.set(gridToWorldX(rn.x), 0.1, gridToWorldZ(rn.y));
-      mesh.scale.set(rn.r, 1, rn.r);
-      const mat = mesh.material as THREE.MeshBasicMaterial;
-      mat.color.set(rn.col);
-      mat.opacity = frac * 0.88;
+      this.dummy.position.set(gridToWorldX(rn.x), 0.1, gridToWorldZ(rn.y));
+      this.dummy.scale.set(rn.r, 1, rn.r);
+      this.dummy.updateMatrix();
+      this.ringMesh.setMatrixAt(rCount, this.dummy.matrix);
+      this.tmpColor.set(rn.col).multiplyScalar(frac);
+      this.ringMesh.setColorAt(rCount, this.tmpColor);
+      rCount++;
     }
-    for (; rIdx < MAX_RINGS; rIdx++) this.ringPool[rIdx].visible = false;
+    this.ringMesh.count = rCount;
+    if (rCount > 0) {
+      this.ringMesh.instanceMatrix.needsUpdate = true;
+      if (this.ringMesh.instanceColor) this.ringMesh.instanceColor.needsUpdate = true;
+    }
 
-    for (let i = 0; i < MAX_DECALS; i++) {
-      const mesh = this.decalPool[i];
+    // 4. Batched Ground Decals
+    let dCount = 0;
+    for (let i = 0; i < S.decals.length && dCount < MAX_DECALS; i++) {
       const d = S.decals[i];
-      if (!d) {
-        mesh.visible = false;
-        continue;
-      }
-      mesh.visible = true;
-      mesh.position.set(gridToWorldX(d.x), 0.045, gridToWorldZ(d.y));
-      mesh.scale.set(d.r, 1, d.r);
-      const mat = mesh.material as THREE.MeshBasicMaterial;
-      mat.color.setHex(
-        d.kind === 'frost' ? 0x3ba8e6 : d.kind === 'acid' ? 0x7942cc : 0x5c2010,
+      const frac = Math.max(0, d.life / d.maxLife);
+      const rad = d.r * (0.55 + frac * 0.45);
+      this.dummy.position.set(gridToWorldX(d.x), 0.045, gridToWorldZ(d.y));
+      this.dummy.scale.set(rad, 1, rad);
+      this.dummy.updateMatrix();
+      this.decalMesh.setMatrixAt(dCount, this.dummy.matrix);
+      this.tmpColor.copy(
+        d.kind === 'frost'
+          ? COL_DECAL_FROST
+          : d.kind === 'acid'
+            ? COL_DECAL_ACID
+            : COL_DECAL_SCORCH,
       );
-      mat.opacity = Math.max(0, d.life / d.maxLife) * 0.34;
+      this.decalMesh.setColorAt(dCount, this.tmpColor);
+      dCount++;
+    }
+    this.decalMesh.count = dCount;
+    if (dCount > 0) {
+      this.decalMesh.instanceMatrix.needsUpdate = true;
+      if (this.decalMesh.instanceColor) this.decalMesh.instanceColor.needsUpdate = true;
     }
 
+    // 5. Persistent Area Zones
     for (let i = 0; i < MAX_ZONES; i++) {
       const slot = this.zonePool[i];
       const z = S.zones[i];
@@ -409,7 +443,8 @@ export class VfxRenderer {
     }
 
     if (S.phase === 'COMBAT' && S.enemies.length > 0) {
-      for (const e of S.enemies) {
+      for (let i = 0; i < S.enemies.length; i++) {
+        const e = S.enemies[i];
         if (e.dead || e.hp >= e.maxHp * 0.999) continue;
         this.projVec.set(
           gridToWorldX(e.x),
@@ -422,18 +457,22 @@ export class VfxRenderer {
         const sy = (-this.projVec.y * 0.5 + 0.5) * height;
         if (sx < -30 || sx > width + 30 || sy < -20 || sy > height + 20) continue;
 
-        const bw = e.isBoss ? 52 : 24;
-        const bh = e.isBoss ? 5 : 3;
+        const bw = e.isBoss ? 56 : 26;
+        const bh = e.isBoss ? 5.5 : 3.2;
         const ratio = Math.max(0, Math.min(1, e.hp / e.maxHp));
-        ctx.fillStyle = 'rgba(10, 14, 24, 0.85)';
-        ctx.fillRect(sx - bw / 2 - 1, sy - bh / 2 - 1, bw + 2, bh + 2);
+        // High-contrast dark backdrop + subtle luminous rim for readability in crimson/void weather
+        ctx.fillStyle = 'rgba(6, 9, 18, 0.92)';
+        ctx.fillRect(sx - bw / 2 - 1.5, sy - bh / 2 - 1.5, bw + 3, bh + 3);
+        ctx.strokeStyle = e.isBoss ? 'rgba(255, 198, 120, 0.72)' : 'rgba(220, 236, 255, 0.35)';
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(sx - bw / 2 - 1.5, sy - bh / 2 - 1.5, bw + 3, bh + 3);
         ctx.fillStyle = e.isBoss
           ? '#ff5475'
           : ratio > 0.5
-            ? '#52e0a8'
+            ? '#52e8ae'
             : ratio > 0.25
-              ? '#f5c762'
-              : '#ff6b78';
+              ? '#f7ca62'
+              : '#ff6678';
         ctx.fillRect(sx - bw / 2, sy - bh / 2, bw * ratio, bh);
       }
     }
@@ -442,7 +481,8 @@ export class VfxRenderer {
     ctx.save();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    for (const f of S.floats) {
+    for (let i = 0; i < S.floats.length; i++) {
+      const f = S.floats[i];
       this.projVec.set(gridToWorldX(f.x), Math.max(0.4, f.z), gridToWorldZ(f.y));
       this.projVec.project(camera);
       if (this.projVec.z < -1 || this.projVec.z > 1) continue;
@@ -456,7 +496,7 @@ export class VfxRenderer {
         ? '800 15px "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
         : '700 12px "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
       ctx.lineWidth = 3.2;
-      ctx.strokeStyle = 'rgba(8, 10, 18, 0.9)';
+      ctx.strokeStyle = 'rgba(8, 10, 18, 0.92)';
       ctx.strokeText(f.text, sx, sy);
       ctx.fillStyle = f.col;
       ctx.fillText(f.text, sx, sy);

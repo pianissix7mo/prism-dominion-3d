@@ -9,20 +9,31 @@ import { getWaveSpec } from '../data/waves';
 import { previewCell, type GameState } from '../sim/state';
 import { stepSim } from '../sim/combat';
 import { detectSoftwareGl, MaterialPool } from './materials';
-import { FloatingIsland } from './island';
+import { FloatingIsland, type SkyThemeId } from './island';
 import { CrystalTowerManager } from './crystals';
 import { InstancedEntities } from './entities';
 import { VfxRenderer } from './vfx';
 import { BoardPicker3D } from './picker';
 
 export type CameraMode = 'diorama' | 'topdown';
-export type QualityMode = 'ultra' | 'smooth';
+export type QualityMode = 'high' | 'medium' | 'low';
+
+export interface PerfStats {
+  fps: number;
+  drawCalls: number;
+  triangles: number;
+}
 
 export interface EngineCallbacks {
   onCellClick: (cell: number) => void;
   onCancelForge: () => void;
   onHudSync: () => void;
+  onContextLost?: (lost: boolean) => void;
+  onPerfUpdate?: (stats: PerfStats) => void;
 }
+
+const FIXED_SIM_DT = 1 / 60;
+const MAX_SUB_STEPS = 8;
 
 const DIORAMA_POS = new THREE.Vector3(-4.2, 27.2, 29.8);
 const DIORAMA_TARGET = new THREE.Vector3(-3.0, -1.6, 1.2);
@@ -30,26 +41,73 @@ const DIORAMA_TARGET = new THREE.Vector3(-3.0, -1.6, 1.2);
 const TOPDOWN_POS = new THREE.Vector3(-1.4, 39.8, 2.8);
 const TOPDOWN_TARGET = new THREE.Vector3(-1.4, 0, 0);
 
-const SKY_THEMES = {
+const SKY_THEMES: Record<
+  SkyThemeId,
+  {
+    bg: THREE.Color;
+    fog: THREE.Color;
+    hemiSky: THREE.Color;
+    hemiGround: THREE.Color;
+    key: THREE.Color;
+    rim: THREE.Color;
+    fogDensity: number;
+  }
+> = {
   normal: {
     bg: new THREE.Color('#0c1226'),
     fog: new THREE.Color('#101933'),
+    hemiSky: new THREE.Color('#9ec4ff'),
+    hemiGround: new THREE.Color('#261d3a'),
     key: new THREE.Color('#dbeaff'),
     rim: new THREE.Color('#f7c06a'),
+    fogDensity: 0.011,
   },
   fly: {
     bg: new THREE.Color('#0a1b2c'),
     fog: new THREE.Color('#112a40'),
-    key: new THREE.Color('#b8f0ff'),
+    hemiSky: new THREE.Color('#a4ecff'),
+    hemiGround: new THREE.Color('#1d2c3f'),
+    key: new THREE.Color('#c2f2ff'),
     rim: new THREE.Color('#5ce4ff'),
+    fogDensity: 0.0108,
   },
   boss: {
     bg: new THREE.Color('#210a13'),
     fog: new THREE.Color('#2b0e19'),
-    key: new THREE.Color('#ffd0c4'),
+    hemiSky: new THREE.Color('#ffb5c4'),
+    hemiGround: new THREE.Color('#301420'),
+    key: new THREE.Color('#ffe0d6'),
     rim: new THREE.Color('#ff4066'),
+    fogDensity: 0.0128,
+  },
+  frost: {
+    bg: new THREE.Color('#0b1a2d'),
+    fog: new THREE.Color('#122942'),
+    hemiSky: new THREE.Color('#b6ecff'),
+    hemiGround: new THREE.Color('#1d2b44'),
+    key: new THREE.Color('#ddf7ff'),
+    rim: new THREE.Color('#7ee8ff'),
+    fogDensity: 0.0118,
+  },
+  void: {
+    bg: new THREE.Color('#140b24'),
+    fog: new THREE.Color('#1c1033'),
+    hemiSky: new THREE.Color('#cbb2ff'),
+    hemiGround: new THREE.Color('#241538'),
+    key: new THREE.Color('#e8dcff'),
+    rim: new THREE.Color('#b46cff'),
+    fogDensity: 0.0124,
   },
 };
+
+export function checkWebGLSupport(): boolean {
+  try {
+    const c = document.createElement('canvas');
+    return !!(c.getContext('webgl2') || c.getContext('webgl'));
+  } catch {
+    return false;
+  }
+}
 
 export class PrismEngine {
   readonly isSoftwareGl: boolean;
@@ -83,7 +141,7 @@ export class PrismEngine {
 
   private isTitleMode = true;
   private cameraMode: CameraMode = 'diorama';
-  private quality: QualityMode = 'ultra';
+  private quality: QualityMode = 'high';
   private transitioningCam = false;
   private desiredPos = DIORAMA_POS.clone();
   private desiredTarget = DIORAMA_TARGET.clone();
@@ -96,6 +154,15 @@ export class PrismEngine {
   private focusSavedTarget = new THREE.Vector3();
   private focusGoalPos = new THREE.Vector3();
   private focusGoalTarget = new THREE.Vector3();
+  private tmpOffset = new THREE.Vector3();
+
+  // Fixed-timestep simulation accumulator + context loss + perf telemetry
+  private simAcc = 0;
+  private contextLost = false;
+  private perfEnabled = false;
+  private perfFrames = 0;
+  private perfAcc = 0;
+  private lastPerf: PerfStats = { fps: 60, drawCalls: 0, triangles: 0 };
 
   private disposed = false;
   private rafId = 0;
@@ -153,7 +220,7 @@ export class PrismEngine {
     // 2. Scene, Sky/Fog, Studio IBL Environment (RoomEnvironment)
     this.scene = new THREE.Scene();
     this.scene.background = SKY_THEMES.normal.bg.clone();
-    this.scene.fog = new THREE.FogExp2(SKY_THEMES.normal.fog.getHex(), 0.0115);
+    this.scene.fog = new THREE.FogExp2(SKY_THEMES.normal.fog.getHex(), SKY_THEMES.normal.fogDensity);
 
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
     this.envRT = this.pmrem.fromScene(new RoomEnvironment(), 0.04);
@@ -183,7 +250,7 @@ export class PrismEngine {
     });
 
     // 4. Lighting
-    this.hemiLight = new THREE.HemisphereLight(0x9ec4ff, 0x261d3a, 0.85);
+    this.hemiLight = new THREE.HemisphereLight(0x9ec4ff, 0x261d3a, 0.88);
     this.scene.add(this.hemiLight);
 
     this.keyLight = new THREE.DirectionalLight(0xdbeaff, 1.9);
@@ -205,11 +272,11 @@ export class PrismEngine {
     this.rimLight.position.set(-20, 14, -18);
     this.scene.add(this.rimLight);
 
-    // 5. Postprocessing (selective high-threshold Bloom on GPU Ultra mode only)
+    // 5. Postprocessing (selective high-threshold Bloom on GPU High mode only)
     if (!this.isSoftwareGl) {
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.38, 0.42, 1.05);
+      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.36, 0.4, 1.08);
       this.composer.addPass(this.bloomPass);
     }
 
@@ -229,7 +296,7 @@ export class PrismEngine {
       this.picker.group,
     );
 
-    // 7. Resize & Pointer Input
+    // 7. Resize, Context Loss & Pointer Input
     this.resize(w, h);
     this.resizeObs = new ResizeObserver(entries => {
       for (const e of entries) {
@@ -240,18 +307,33 @@ export class PrismEngine {
     });
     this.resizeObs.observe(container);
 
-    this.bindPointerEvents();
+    this.bindEvents();
     this.startLoop();
   }
 
-  private bindPointerEvents(): void {
+  private bindEvents(): void {
     const dom = this.renderer.domElement;
     dom.addEventListener('contextmenu', this.onContextMenu);
     dom.addEventListener('pointerdown', this.onPointerDown);
     dom.addEventListener('pointermove', this.onPointerMove);
     dom.addEventListener('pointerup', this.onPointerUp);
     dom.addEventListener('pointerleave', this.onPointerLeave);
+    dom.addEventListener('webglcontextlost', this.onWebglContextLost);
+    dom.addEventListener('webglcontextrestored', this.onWebglContextRestored);
   }
+
+  private onWebglContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.contextLost = true;
+    this.callbacks.onContextLost?.(true);
+  };
+
+  private onWebglContextRestored = (): void => {
+    this.contextLost = false;
+    this.lastTs = performance.now();
+    this.simAcc = 0;
+    this.callbacks.onContextLost?.(false);
+  };
 
   private onContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
@@ -339,12 +421,29 @@ export class PrismEngine {
 
   setQuality(mode: QualityMode): void {
     this.quality = mode;
+    const dprCap = mode === 'high' ? 2 : mode === 'medium' ? 1.5 : 1;
     if (!this.isSoftwareGl) {
-      this.renderer.setPixelRatio(
-        mode === 'ultra' ? Math.min(window.devicePixelRatio || 1, 2) : 1,
-      );
-      this.renderer.shadowMap.enabled = mode === 'ultra';
+      const dpr = Math.min(window.devicePixelRatio || 1, dprCap);
+      this.renderer.setPixelRatio(dpr);
+      const shadows = mode !== 'low';
+      this.renderer.shadowMap.enabled = shadows;
+      this.keyLight.castShadow = shadows;
+      this.renderer.shadowMap.needsUpdate = true;
     }
+    this.island.setParticleDensity(mode === 'high' ? 1.0 : mode === 'medium' ? 0.55 : 0.25);
+    const w = Math.max(200, this.container.clientWidth);
+    const h = Math.max(160, this.container.clientHeight);
+    this.resize(w, h);
+  }
+
+  setPerfMonitor(enabled: boolean): void {
+    this.perfEnabled = enabled;
+    this.perfFrames = 0;
+    this.perfAcc = 0;
+  }
+
+  getPerfStats(): PerfStats {
+    return this.lastPerf;
   }
 
   getQuality(): QualityMode {
@@ -361,7 +460,8 @@ export class PrismEngine {
     this.renderer.setSize(w, h, false);
     if (this.composer) this.composer.setSize(w, h);
     if (this.bloomPass) this.bloomPass.setSize(w, h);
-    const dpr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+    const dprCap = this.quality === 'high' ? 2 : this.quality === 'medium' ? 1.5 : 1;
+    const dpr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, dprCap);
     this.overlayCanvas.width = Math.floor(w * dpr);
     this.overlayCanvas.height = Math.floor(h * dpr);
     this.overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -398,7 +498,9 @@ export class PrismEngine {
       const rawDt = Math.min(0.05, Math.max(0.001, (now - this.lastTs) / 1000));
       this.lastTs = now;
 
-      this.frameStep(rawDt);
+      if (!this.contextLost) {
+        this.frameStep(rawDt);
+      }
 
       if (this.isSoftwareGl) {
         this.afterDraw(tick);
@@ -413,37 +515,44 @@ export class PrismEngine {
     }
   }
 
+  private resolveSkyTheme(wave: number, isBoss: boolean, isFly: boolean): SkyThemeId {
+    if (isBoss) return 'boss';
+    if (isFly) return 'fly';
+    if (wave >= 50 && wave % 10 >= 5) return 'void';
+    if (wave >= 25 && wave % 10 >= 6) return 'frost';
+    return 'normal';
+  }
+
   private frameStep(rawDt: number): void {
     const S = this.state;
     let stateChanged = false;
 
-    // 1. Step pure simulation (with fixed sub-steps at 2x/3x/5x speed!)
+    // 1. Fixed-timestep sub-stepping (prevents projectile tunneling / teleporting at 2x/3x/5x or tab resume)
     if (!S.paused && !this.isTitleMode) {
-      const totalSimDt = rawDt * S.speed;
-      const subSteps = S.speed >= 5 ? 4 : S.speed >= 3 ? 3 : S.speed >= 2 ? 2 : 1;
-      const subDt = totalSimDt / subSteps;
-      for (let i = 0; i < subSteps; i++) {
-        if (stepSim(S, subDt)) stateChanged = true;
+      this.simAcc = Math.min(this.simAcc + rawDt * S.speed, FIXED_SIM_DT * MAX_SUB_STEPS);
+      let steps = 0;
+      while (this.simAcc >= FIXED_SIM_DT && steps < MAX_SUB_STEPS) {
+        if (stepSim(S, FIXED_SIM_DT)) stateChanged = true;
+        this.simAcc -= FIXED_SIM_DT;
+        steps++;
       }
     } else {
+      this.simAcc = 0;
       S.time += rawDt;
     }
 
-    // 2. Dynamic Wave Sky / Atmosphere Theme
+    // 2. Dynamic Wave Sky / Atmosphere Theme (smooth exponential interpolation)
     const waveSpec = getWaveSpec(S.wave);
-    const waveTheme: 'normal' | 'fly' | 'boss' = waveSpec.boss
-      ? 'boss'
-      : waveSpec.fly
-        ? 'fly'
-        : 'normal';
+    const waveTheme = this.resolveSkyTheme(S.wave, !!waveSpec.boss, !!waveSpec.fly);
     const theme = SKY_THEMES[waveTheme];
-    const lerpK = Math.min(1, rawDt * 2.2);
+    const lerpK = 1 - Math.exp(-2.2 * rawDt);
     (this.scene.background as THREE.Color).lerp(theme.bg, lerpK);
     if (this.scene.fog instanceof THREE.FogExp2) {
       this.scene.fog.color.lerp(theme.fog, lerpK);
-      const targetDensity = waveTheme === 'boss' ? 0.0135 : 0.011;
-      this.scene.fog.density += (targetDensity - this.scene.fog.density) * lerpK;
+      this.scene.fog.density += (theme.fogDensity - this.scene.fog.density) * lerpK;
     }
+    this.hemiLight.color.lerp(theme.hemiSky, lerpK);
+    this.hemiLight.groundColor.lerp(theme.hemiGround, lerpK);
     this.keyLight.color.lerp(theme.key, lerpK);
     this.rimLight.color.lerp(theme.rim, lerpK);
 
@@ -458,7 +567,7 @@ export class PrismEngine {
       );
       this.camera.lookAt(-2.4, -1.8, 0.8);
     } else {
-      // Check for newly triggered Immortal/Eternal fusion dramatic camera focus
+      // Check for newly triggered Immortal/Eternal fusion dramatic camera focus (zero allocation)
       if (S.cameraFocusEvent) {
         const ev = S.cameraFocusEvent;
         S.cameraFocusEvent = null;
@@ -468,16 +577,15 @@ export class PrismEngine {
         this.focusSavedPos.copy(this.camera.position);
         this.focusSavedTarget.copy(this.controls.target);
         this.focusGoalTarget.set(gridToWorldX(ev.u), 1.2, gridToWorldZ(ev.v));
-        const offset = new THREE.Vector3()
+        this.tmpOffset
           .subVectors(this.camera.position, this.controls.target)
           .multiplyScalar(ev.zoomScale);
-        this.focusGoalPos.copy(this.focusGoalTarget).add(offset);
+        this.focusGoalPos.copy(this.focusGoalTarget).add(this.tmpOffset);
       }
 
       if (this.focusActive) {
         this.focusTimer += rawDt;
         const p = Math.min(1, this.focusTimer / this.focusDuration);
-        // Smooth bell curve: zoom in fast during first 35%, hold, ease back during last 40%
         const weight = p < 0.35 ? p / 0.35 : p < 0.65 ? 1 : (1 - p) / 0.35;
         const smoothW = weight * weight * (3 - 2 * weight);
         this.camera.position.lerpVectors(this.focusSavedPos, this.focusGoalPos, smoothW);
@@ -488,8 +596,8 @@ export class PrismEngine {
         this.camera.position.lerp(this.desiredPos, k);
         this.controls.target.lerp(this.desiredTarget, k);
         if (
-          this.camera.position.distanceTo(this.desiredPos) < 0.08 &&
-          this.controls.target.distanceTo(this.desiredTarget) < 0.08
+          this.camera.position.distanceToSquared(this.desiredPos) < 0.0064 &&
+          this.controls.target.distanceToSquared(this.desiredTarget) < 0.0064
         ) {
           this.transitioningCam = false;
         }
@@ -509,16 +617,17 @@ export class PrismEngine {
     }
 
     // 4. Update all 3D subsystems
+    const isDarkTheme = waveTheme === 'boss' || waveTheme === 'void';
     this.island.update(S.time, rawDt, S.minerEffLv, waveTheme);
     this.entities.update(S, S.time);
     this.towers.syncAndAnimate(S, S.time, rawDt);
-    this.vfx.update(S, S.time, waveTheme === 'fly');
+    this.vfx.update(S, S.time, waveTheme === 'fly', isDarkTheme);
     if (!this.isTitleMode) {
       this.picker.update(S, S.time);
     }
 
-    // 5. Render 3D scene (Composer Bloom on GPU Ultra, direct render on Smooth / Software GL)
-    if (this.composer && this.quality === 'ultra' && !this.isSoftwareGl) {
+    // 5. Render 3D scene (Composer Bloom on GPU High, direct render on Medium/Low/Software GL)
+    if (this.composer && this.quality === 'high' && !this.isSoftwareGl) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
@@ -542,7 +651,24 @@ export class PrismEngine {
       this.overlayCtx.clearRect(0, 0, this.container.clientWidth, this.container.clientHeight);
     }
 
-    // 7. Throttled React HUD sync (~8 Hz during active combat or immediately on phase transitions)
+    // 7. Optional FPS / DrawCalls monitor (throttled to ~2.5Hz)
+    if (this.perfEnabled) {
+      this.perfFrames++;
+      this.perfAcc += rawDt;
+      if (this.perfAcc >= 0.4) {
+        const info = this.renderer.info.render;
+        this.lastPerf = {
+          fps: Math.round(this.perfFrames / this.perfAcc),
+          drawCalls: info.calls,
+          triangles: info.triangles,
+        };
+        this.perfFrames = 0;
+        this.perfAcc = 0;
+        this.callbacks.onPerfUpdate?.(this.lastPerf);
+      }
+    }
+
+    // 8. Throttled React HUD sync (~8 Hz during active combat or immediately on phase transitions)
     this.hudAcc += rawDt;
     if (stateChanged || (S.phase === 'COMBAT' && this.hudAcc >= 0.12)) {
       this.hudAcc = 0;
@@ -562,6 +688,8 @@ export class PrismEngine {
     dom.removeEventListener('pointermove', this.onPointerMove);
     dom.removeEventListener('pointerup', this.onPointerUp);
     dom.removeEventListener('pointerleave', this.onPointerLeave);
+    dom.removeEventListener('webglcontextlost', this.onWebglContextLost);
+    dom.removeEventListener('webglcontextrestored', this.onWebglContextRestored);
 
     this.controls.dispose();
     this.island.dispose();
@@ -570,6 +698,8 @@ export class PrismEngine {
     this.vfx.dispose();
     this.picker.dispose();
     this.mats.dispose();
+    if (this.bloomPass) this.bloomPass.dispose();
+    if (this.composer) this.composer.dispose();
     this.envRT.dispose();
     this.pmrem.dispose();
     this.renderer.dispose();

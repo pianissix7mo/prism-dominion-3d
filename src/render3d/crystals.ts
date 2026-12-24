@@ -31,6 +31,8 @@ export class CrystalTowerManager {
   private sharedStarGeo: THREE.OctahedronGeometry;
   private lastBoardVersion = -1;
   private activePointLights = 0;
+  private seenIds = new Set<number>();
+  private toRemove: number[] = [];
 
   constructor(private mats: MaterialPool) {
     this.sharedSatGeo = new THREE.OctahedronGeometry(0.14, 0);
@@ -278,7 +280,7 @@ export class CrystalTowerManager {
           phase: (i / 3) * Math.PI * 2,
         });
       }
-      const mMat = this.mats.createMandalaShader(sp!.ringCol);
+      const mMat = this.mats.createMandalaShader(sp!.ringCol, false);
       const mand = new THREE.Mesh(this.sharedMandalaGeo, mMat);
       mand.rotation.x = -Math.PI / 2;
       mand.scale.setScalar(2.4);
@@ -323,7 +325,7 @@ export class CrystalTowerManager {
           phase: (i / 6) * Math.PI * 2,
         });
       }
-      const m1Mat = this.mats.createMandalaShader('#ffe48a');
+      const m1Mat = this.mats.createMandalaShader('#ffe48a', false);
       const m1 = new THREE.Mesh(this.sharedMandalaGeo, m1Mat);
       m1.rotation.x = -Math.PI / 2;
       m1.scale.setScalar(3.5);
@@ -331,7 +333,7 @@ export class CrystalTowerManager {
       root.add(m1);
       mandalas.push({ mesh: m1, mat: m1Mat, speed: 1.0 });
 
-      const m2Mat = this.mats.createMandalaShader('#d49eff');
+      const m2Mat = this.mats.createMandalaShader('#d49eff', false);
       const m2 = new THREE.Mesh(this.sharedMandalaGeo, m2Mat);
       m2.rotation.x = -Math.PI / 2;
       m2.scale.setScalar(2.4);
@@ -373,6 +375,9 @@ export class CrystalTowerManager {
   private removeVisual(id: number): void {
     const v = this.visuals.get(id);
     if (!v) return;
+    for (const m of v.mandalas) {
+      m.mat.dispose();
+    }
     v.root.traverse(obj => {
       if (obj instanceof THREE.PointLight) {
         this.activePointLights = Math.max(0, this.activePointLights - 1);
@@ -384,15 +389,14 @@ export class CrystalTowerManager {
 
   syncAndAnimate(S: GameState, time: number, dt: number): void {
     const needSync = S.boardVersion !== this.lastBoardVersion;
-    const seen = new Set<number>();
+    if (needSync) this.seenIds.clear();
 
     for (let i = 0; i < S.cells.length; i++) {
       const cell = S.cells[i];
       if (!cell || cell.type !== 'GEM') continue;
-      seen.add(cell.id);
+      if (needSync) this.seenIds.add(cell.id);
       let vis = this.visuals.get(cell.id);
-      const sig = this.towerSignature(cell);
-      if (!vis || (needSync && vis.sig !== sig)) {
+      if (!vis || (needSync && vis.sig !== this.towerSignature(cell))) {
         if (vis) this.removeVisual(cell.id);
         vis = this.createVisual(cell);
         this.visuals.set(cell.id, vis);
@@ -436,8 +440,12 @@ export class CrystalTowerManager {
     }
 
     if (needSync) {
-      for (const id of Array.from(this.visuals.keys())) {
-        if (!seen.has(id)) this.removeVisual(id);
+      this.toRemove.length = 0;
+      for (const id of this.visuals.keys()) {
+        if (!this.seenIds.has(id)) this.toRemove.push(id);
+      }
+      for (let i = 0; i < this.toRemove.length; i++) {
+        this.removeVisual(this.toRemove[i]);
       }
       this.lastBoardVersion = S.boardVersion;
     }

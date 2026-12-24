@@ -4,12 +4,12 @@ import { BLUEPRINTS } from '../data/blueprints';
 import type { GameState } from '../sim/state';
 import type { MaterialPool } from './materials';
 
-const MAX_WALLS = 400;
-const MAX_ENEMIES = 260;
+const MAX_WALLS = 420;
+const MAX_ENEMIES = 320;
 const MAX_DRONES = 96;
 const MAX_MINERS = 40;
-const MAX_SHOTS = 320;
-const MAX_SHARDS = 260;
+const MAX_SHOTS = 400;
+const MAX_SHARDS = 300;
 
 const ENEMY_COLORS: Record<string, number> = {
   normal: 0x9aa4b8,
@@ -19,6 +19,13 @@ const ENEMY_COLORS: Record<string, number> = {
   fly: 0x6bc7ff,
   boss: 0xff4c6a,
 };
+
+const COL_SLOW = new THREE.Color(0x55d6ff);
+const COL_POISON = new THREE.Color(0xb066ff);
+const COL_MIDAS = new THREE.Color(0xffe066);
+const COL_WHITE = new THREE.Color(0xffffff);
+const COL_WALL_NORMAL = new THREE.Color('#aab4cc');
+const COL_WALL_STAR = new THREE.Color('#f0ca6e');
 
 export class InstancedEntities {
   readonly group = new THREE.Group();
@@ -212,8 +219,6 @@ export class InstancedEntities {
 
   private syncWalls(S: GameState): void {
     const bp = S.activeBpId ? BLUEPRINTS[S.activeBpId] : null;
-    const normalWallCol = new THREE.Color('#aab4cc');
-    const starSlotCol = new THREE.Color('#f0ca6e');
     let count = 0;
     for (let i = 0; i < CELLS && count < MAX_WALLS; i++) {
       const cell = S.cells[i];
@@ -229,7 +234,7 @@ export class InstancedEntities {
       this.dummy.updateMatrix();
       this.wallMesh.setMatrixAt(count, this.dummy.matrix);
       const isTowerSlot = !!(bp && bp.towerSet.has(i));
-      this.wallMesh.setColorAt(count, isTowerSlot ? starSlotCol : normalWallCol);
+      this.wallMesh.setColorAt(count, isTowerSlot ? COL_WALL_STAR : COL_WALL_NORMAL);
       count++;
     }
     this.wallMesh.count = count;
@@ -273,12 +278,12 @@ export class InstancedEntities {
       this.dummy.updateMatrix();
       this.enemyMesh.setMatrixAt(eCount, this.dummy.matrix);
 
-      // Color reflects type + status effects (hitFlash, frost slow, poison, midas gold)
+      // Color reflects type + status effects (hitFlash, frost slow, poison, midas gold) — zero GC alloc
       this.tmpColor.setHex(ENEMY_COLORS[e.kind] || 0x9aa4b8);
-      if (e.slowT > 0) this.tmpColor.lerp(new THREE.Color(0x55d6ff), 0.5);
-      if (e.poisons.length > 0) this.tmpColor.lerp(new THREE.Color(0xb066ff), 0.45);
-      if (e.midasT > 0) this.tmpColor.lerp(new THREE.Color(0xffe066), 0.45);
-      if (e.hitFlash > 0.1) this.tmpColor.lerp(new THREE.Color(0xffffff), Math.min(0.85, e.hitFlash));
+      if (e.slowT > 0) this.tmpColor.lerp(COL_SLOW, 0.5);
+      if (e.poisons.length > 0) this.tmpColor.lerp(COL_POISON, 0.45);
+      if (e.midasT > 0) this.tmpColor.lerp(COL_MIDAS, 0.45);
+      if (e.hitFlash > 0.1) this.tmpColor.lerp(COL_WHITE, Math.min(0.85, e.hitFlash));
       this.enemyMesh.setColorAt(eCount, this.tmpColor);
       eCount++;
 

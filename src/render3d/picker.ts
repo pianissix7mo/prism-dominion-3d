@@ -1,17 +1,41 @@
 import * as THREE from 'three';
-import { N, QUAL, gridToWorldX, gridToWorldZ, gxOf, gyOf, worldToGrid } from '../data/constants';
+import {
+  CELLS,
+  N,
+  QUAL,
+  gridToWorldX,
+  gridToWorldZ,
+  gxOf,
+  gyOf,
+  worldToGrid,
+} from '../data/constants';
 import { ELEMENTS } from '../data/elements';
+import { SPECIALS, type RecipeReq } from '../data/specials';
 import { BLUEPRINTS } from '../data/blueprints';
 import {
-  candGems,
   currentHand,
   gemStat,
   selectedGem,
   towerAuraInfo,
   type GameState,
+  type GemCell,
 } from '../sim/state';
 
-const MAX_HOLO = 160;
+const MAX_HOLO = 180;
+const MAX_ING_BEACONS = 6;
+
+// 3-color Blueprint preview palette (pre-allocated, zero GC)
+const HOLO_EMPTY_WALL = new THREE.Color('#47d7ff'); // Cyan: empty buildable wall
+const HOLO_EMPTY_STAR = new THREE.Color('#ffe070'); // Gold: empty prime ★ tower slot
+const HOLO_REUSE = new THREE.Color('#4ee89e'); // Emerald: reusable existing wall / tower on ★ slot
+const HOLO_CONFLICT = new THREE.Color('#ff5470'); // Crimson: occupied conflict (gem on wall slot)
+
+function gemMatchesReq(g: GemCell, req: RecipeReq): boolean {
+  if (req.kind === 'anyEternal') return !!(g.specId && SPECIALS[g.specId]?.tier === 'eternal');
+  if (req.kind === 'anyFlawless') return !g.specId && g.q >= 3;
+  if (req.kind === 'spec') return g.specId === req.specId;
+  return !g.specId && g.elem === req.elem && g.q >= req.minQ;
+}
 
 export class BoardPicker3D {
   readonly group = new THREE.Group();
@@ -24,6 +48,7 @@ export class BoardPicker3D {
   private hoverFrame: THREE.Mesh;
   private hoverMat: THREE.MeshBasicMaterial;
   private selectFrame: THREE.Mesh;
+  private selectMat: THREE.MeshBasicMaterial;
   private rangeRing: THREE.Mesh;
   private rangeMat: THREE.MeshBasicMaterial;
   private auraRing: THREE.Mesh;
@@ -37,6 +62,15 @@ export class BoardPicker3D {
 
   // Candidate rings during PICK phase
   private candRings: THREE.Mesh[] = [];
+
+  // Recipe ingredient 3D highlight pillars + rings (for 36 four-tier towers)
+  private ingPillars: THREE.Mesh[] = [];
+  private ingRings: THREE.Mesh[] = [];
+  private ingPillarMat: THREE.MeshBasicMaterial;
+  private ingRingMat: THREE.MeshBasicMaterial;
+  private ingCells: number[] = [];
+  private lastIngKey = '';
+
   private geometries: THREE.BufferGeometry[] = [];
   private materials: THREE.Material[] = [];
 
@@ -68,7 +102,7 @@ export class BoardPicker3D {
     this.group.add(this.hoverFrame);
 
     // Selected tile frame
-    const selMat = this.trackMat(
+    this.selectMat = this.trackMat(
       new THREE.MeshBasicMaterial({
         color: 0xffe082,
         transparent: true,
@@ -77,7 +111,7 @@ export class BoardPicker3D {
         depthWrite: false,
       }),
     );
-    this.selectFrame = new THREE.Mesh(frameGeo, selMat);
+    this.selectFrame = new THREE.Mesh(frameGeo, this.selectMat);
     this.selectFrame.position.y = 0.07;
     this.selectFrame.visible = false;
     this.group.add(this.selectFrame);
@@ -133,13 +167,53 @@ export class BoardPicker3D {
       this.candRings.push(mesh);
     }
 
+    // Recipe Ingredient Highlight Beacons (shared geometry & materials)
+    const ingPilGeo = this.trackGeo(new THREE.CylinderGeometry(0.32, 0.44, 5.2, 12, 1, true));
+    ingPilGeo.translate(0, 2.6, 0);
+    this.ingPillarMat = this.trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xffe478,
+        transparent: true,
+        opacity: 0.34,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    const ingRingGeo = this.trackGeo(new THREE.RingGeometry(0.46, 0.64, 24));
+    ingRingGeo.rotateX(-Math.PI / 2);
+    this.ingRingMat = this.trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xffe478,
+        transparent: true,
+        opacity: 0.92,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    for (let i = 0; i < MAX_ING_BEACONS; i++) {
+      const pil = new THREE.Mesh(ingPilGeo, this.ingPillarMat);
+      pil.visible = false;
+      this.group.add(pil);
+      this.ingPillars.push(pil);
+
+      const rg = new THREE.Mesh(ingRingGeo, this.ingRingMat);
+      rg.position.y = 0.1;
+      rg.visible = false;
+      this.group.add(rg);
+      this.ingRings.push(rg);
+    }
+
     // Holographic Blueprint Wall Preview (InstancedMesh)
     const holoGeo = this.trackGeo(new THREE.BoxGeometry(0.84, 0.44, 0.84));
     const holoMat = this.trackMat(
       new THREE.MeshBasicMaterial({
         color: 0xffffff,
         transparent: true,
-        opacity: 0.34,
+        opacity: 0.38,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
       }),
@@ -197,22 +271,37 @@ export class BoardPicker3D {
       return;
     }
 
-    const wallCol = new THREE.Color('#47d7ff');
-    const starCol = new THREE.Color('#ffe070');
     let count = 0;
+    for (let i = 0; i < bp.order.length && count < MAX_HOLO; i++) {
+      const c = bp.order[i];
+      const cell = S.cells[c];
+      const isStar = bp.towerSet.has(c);
 
-    for (const c of bp.order) {
-      if (count >= MAX_HOLO) break;
-      if (!isFullPreview && S.cells[c] !== null) continue;
+      let col: THREE.Color;
+      let heightScale: number;
+      if (cell === null) {
+        // Empty buildable slot
+        col = isStar ? HOLO_EMPTY_STAR : HOLO_EMPTY_WALL;
+        heightScale = isStar ? 1.35 : 0.95;
+      } else if (cell.type === 'WALL' || (cell.type === 'GEM' && isStar)) {
+        // Already built / reusable match
+        if (!isFullPreview) continue;
+        col = HOLO_REUSE;
+        heightScale = 0.65;
+      } else {
+        // Existing gem occupies a non-star wall slot -> conflict highlight
+        col = HOLO_CONFLICT;
+        heightScale = 1.25;
+      }
+
       const wx = gridToWorldX(gxOf(c) + 0.5);
       const wz = gridToWorldZ(gyOf(c) + 0.5);
-      const isStar = bp.towerSet.has(c);
-      this.dummy.position.set(wx, isStar ? 0.28 : 0.22, wz);
+      this.dummy.position.set(wx, 0.22 * heightScale, wz);
       this.dummy.rotation.set(0, 0, 0);
-      this.dummy.scale.set(1, isStar ? 1.35 : 0.95, 1);
+      this.dummy.scale.set(1, heightScale, 1);
       this.dummy.updateMatrix();
       this.holoMesh.setMatrixAt(count, this.dummy.matrix);
-      this.holoMesh.setColorAt(count, isStar ? starCol : wallCol);
+      this.holoMesh.setColorAt(count, col);
       count++;
     }
     this.holoMesh.count = count;
@@ -229,8 +318,41 @@ export class BoardPicker3D {
     }
   }
 
+  private syncRecipeHighlights(S: GameState): void {
+    const specId = S.hoverSpecId;
+    const key = `${specId || ''}_${S.boardVersion}`;
+    if (key === this.lastIngKey) return;
+    this.lastIngKey = key;
+    this.ingCells.length = 0;
+
+    if (!specId) return;
+    const sp = SPECIALS[specId];
+    if (!sp) return;
+
+    // Collect owned gems and match each recipe requirement uniquely
+    const used = new Set<number>();
+    for (const req of sp.need) {
+      let best: GemCell | null = null;
+      for (let i = 0; i < CELLS; i++) {
+        const cell = S.cells[i];
+        if (!cell || cell.type !== 'GEM' || used.has(cell.id)) continue;
+        if (!gemMatchesReq(cell, req)) continue;
+        if (!best || (cell.cand && !best.cand) || cell.q < best.q) {
+          best = cell;
+        }
+      }
+      if (best && this.ingCells.length < MAX_ING_BEACONS) {
+        used.add(best.id);
+        this.ingCells.push(best.c);
+      }
+    }
+    this.ingPillarMat.color.set(sp.ringCol || sp.hi);
+    this.ingRingMat.color.set(sp.ringCol || sp.hi);
+  }
+
   update(S: GameState, time: number): void {
     this.syncBlueprintHolo(S);
+    this.syncRecipeHighlights(S);
 
     // 1. Hover Frame
     if (S.hoverCell >= 0) {
@@ -261,6 +383,7 @@ export class BoardPicker3D {
         0.072,
         gridToWorldZ(gyOf(S.selectedCell) + 0.5),
       );
+      this.selectMat.color.setHex(selG?.locked ? 0x62f2c8 : 0xffe082);
     } else {
       this.selectFrame.visible = false;
     }
@@ -306,22 +429,47 @@ export class BoardPicker3D {
       this.auraRing.visible = false;
     }
 
-    // 3. Candidate rings during PICK phase
-    const cands = S.phase === 'PICK' ? candGems(S) : [];
-    for (let i = 0; i < 5; i++) {
-      const ring = this.candRings[i];
-      const cg = cands[i];
-      if (!cg) {
-        ring.visible = false;
-        continue;
+    // 3. Candidate rings during PICK phase (zero per-frame array allocation)
+    let cIdx = 0;
+    if (S.phase === 'PICK') {
+      for (let i = 0; i < CELLS && cIdx < 5; i++) {
+        const cell = S.cells[i];
+        if (!cell || cell.type !== 'GEM' || !cell.cand) continue;
+        const ring = this.candRings[cIdx];
+        ring.visible = true;
+        ring.position.set(gridToWorldX(gxOf(cell.c) + 0.5), 0.088, gridToWorldZ(gyOf(cell.c) + 0.5));
+        const isRec = cell.id === S.advice.pickRecId;
+        const mat = ring.material as THREE.MeshBasicMaterial;
+        mat.color.setHex(isRec ? 0xffe478 : 0x5ae8d0);
+        const pulse = 1 + Math.sin(time * (isRec ? 7 : 4) + cIdx) * 0.09;
+        ring.scale.setScalar(pulse);
+        cIdx++;
       }
-      ring.visible = true;
-      ring.position.set(gridToWorldX(gxOf(cg.c) + 0.5), 0.088, gridToWorldZ(gyOf(cg.c) + 0.5));
-      const isRec = cg.id === S.advice.pickRecId;
-      const mat = ring.material as THREE.MeshBasicMaterial;
-      mat.color.setHex(isRec ? 0xffe478 : 0x5ae8d0);
-      const pulse = 1 + Math.sin(time * (isRec ? 7 : 4) + i) * 0.09;
-      ring.scale.setScalar(pulse);
+    }
+    for (; cIdx < 5; cIdx++) {
+      this.candRings[cIdx].visible = false;
+    }
+
+    // 4. Recipe Ingredient 3D Highlight Beacons
+    const ingPulse = 0.88 + Math.sin(time * 6.5) * 0.14;
+    this.ingPillarMat.opacity = 0.24 + Math.sin(time * 5.2) * 0.1;
+    for (let i = 0; i < MAX_ING_BEACONS; i++) {
+      const pil = this.ingPillars[i];
+      const rg = this.ingRings[i];
+      if (i < this.ingCells.length) {
+        const c = this.ingCells[i];
+        const wx = gridToWorldX(gxOf(c) + 0.5);
+        const wz = gridToWorldZ(gyOf(c) + 0.5);
+        pil.visible = true;
+        pil.position.set(wx, 0.06, wz);
+        pil.scale.set(ingPulse, 1, ingPulse);
+        rg.visible = true;
+        rg.position.set(wx, 0.105, wz);
+        rg.scale.setScalar(1 + Math.sin(time * 7 + i) * 0.12);
+      } else {
+        pil.visible = false;
+        rg.visible = false;
+      }
     }
   }
 

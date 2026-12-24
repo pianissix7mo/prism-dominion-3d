@@ -4,7 +4,15 @@ let ac: AudioContext | null = null;
 let master: GainNode | null = null;
 let wet: GainNode | null = null;
 let noiseBuf: AudioBuffer | null = null;
+const MUTE_KEY = 'prism_dominion_muted';
 let muted = false;
+try {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    muted = window.localStorage.getItem(MUTE_KEY) === '1';
+  }
+} catch {
+  muted = false;
+}
 const last: Record<string, number> = {};
 let killIdx = 0;
 const pent = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
@@ -116,6 +124,13 @@ export const Sound = {
   isMuted: () => muted,
   toggleMute(): boolean {
     muted = !muted;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(MUTE_KEY, muted ? '1' : '0');
+      }
+    } catch {
+      // ignore storage errors
+    }
     init();
     if (master && ac) {
       master.gain.setTargetAtTime(muted ? 0 : 0.52, ac.currentTime, 0.015);

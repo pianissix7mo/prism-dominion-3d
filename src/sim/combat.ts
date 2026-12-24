@@ -1,4 +1,4 @@
-import { AIR_SEG, CELLS, ECO, WAY, fmtNum, gxOf, gyOf } from '../data/constants';
+import { AIR_SEG, CELLS, ECO, N, WAY, fmtNum, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS } from '../data/elements';
 import { SPECIALS } from '../data/specials';
 import { Sound } from '../audio/sound';
@@ -24,6 +24,86 @@ import {
   type SpawnSpec,
 } from './state';
 import { computeCoachAdvice } from './coach';
+
+// Reusable 23x23 spatial bucket index for fast O(local) targeting & AoE queries in 100-wave endless
+const enemyGrid: EnemyUnit[][] = Array.from({ length: CELLS }, () => []);
+const touchedBuckets: number[] = [];
+let gridBuiltForTick = false;
+
+function rebuildEnemyGrid(enemies: EnemyUnit[]): void {
+  for (let i = 0; i < touchedBuckets.length; i++) {
+    enemyGrid[touchedBuckets[i]].length = 0;
+  }
+  touchedBuckets.length = 0;
+  for (let i = 0; i < enemies.length; i++) {
+    const e = enemies[i];
+    if (e.dead) continue;
+    const gx = Math.max(0, Math.min(N - 1, e.x | 0));
+    const gy = Math.max(0, Math.min(N - 1, e.y | 0));
+    const idx = gy * N + gx;
+    const bucket = enemyGrid[idx];
+    if (bucket.length === 0) touchedBuckets.push(idx);
+    bucket.push(e);
+  }
+  gridBuiltForTick = true;
+}
+
+function forEachEnemyInRadius(
+  S: GameState,
+  cx: number,
+  cy: number,
+  radius: number,
+  fn: (e: EnemyUnit, distSq: number) => void,
+): void {
+  const r2 = radius * radius;
+  if (!gridBuiltForTick || S.enemies.length <= 18) {
+    for (let i = 0; i < S.enemies.length; i++) {
+      const e = S.enemies[i];
+      if (e.dead) continue;
+      const dx = e.x - cx;
+      const dy = e.y - cy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= r2) fn(e, d2);
+    }
+    return;
+  }
+  const minX = Math.max(0, Math.floor(cx - radius));
+  const maxX = Math.min(N - 1, Math.floor(cx + radius));
+  const minY = Math.max(0, Math.floor(cy - radius));
+  const maxY = Math.min(N - 1, Math.floor(cy + radius));
+  for (let gy = minY; gy <= maxY; gy++) {
+    const row = gy * N;
+    for (let gx = minX; gx <= maxX; gx++) {
+      const bucket = enemyGrid[row + gx];
+      for (let k = 0; k < bucket.length; k++) {
+        const e = bucket[k];
+        if (e.dead) continue;
+        const dx = e.x - cx;
+        const dy = e.y - cy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 <= r2) fn(e, d2);
+      }
+    }
+  }
+}
+
+function findNearestUnvisited(
+  S: GameState,
+  cx: number,
+  cy: number,
+  maxRadius: number,
+  visited: Set<number>,
+): EnemyUnit | null {
+  let best: EnemyUnit | null = null;
+  let bestSq = maxRadius * maxRadius;
+  forEachEnemyInRadius(S, cx, cy, maxRadius, (e, d2) => {
+    if (!visited.has(e.id) && d2 < bestSq) {
+      bestSq = d2;
+      best = e;
+    }
+  });
+  return best;
+}
 
 export function armorFactor(a: number): number {
   return a >= 0 ? 20 / (20 + a) : Math.min(2.0, 1 - a * 0.03);
@@ -226,11 +306,9 @@ export function detonateMirror(S: GameState, e: EnemyUnit): void {
     maxLife: 0.9,
     big: true,
   });
-  for (const o of S.enemies) {
-    if (!o.dead && Math.hypot(o.x - e.x, o.y - e.y) <= mk.rad) {
-      applyDamage(S, o, dmg, mk.tower, { pure: true, silent: true, noMirror: true });
-    }
-  }
+  forEachEnemyInRadius(S, e.x, e.y, mk.rad, o => {
+    applyDamage(S, o, dmg, mk.tower, { pure: true, silent: true, noMirror: true });
+  });
 }
 
 export function killEnemy(S: GameState, e: EnemyUnit, tower: GemCell | null): void {
@@ -276,12 +354,10 @@ export function killEnemy(S: GameState, e: EnemyUnit, tower: GemCell | null): vo
     const pm = e.plagueMark;
     spawnRing(S, e.x, e.y, pm.col, 2.4, 0.42);
     addDecal(S, e.x, e.y, 1.5, 'acid');
-    for (const o of S.enemies) {
-      if (!o.dead && Math.hypot(o.x - e.x, o.y - e.y) <= 2.4) {
-        addPoison(S, o, pm.dps, 4.5, pm.tower, pm);
-        applyDamage(S, o, pm.burst, pm.tower, { pure: true, silent: true });
-      }
-    }
+    forEachEnemyInRadius(S, e.x, e.y, 2.4, o => {
+      addPoison(S, o, pm.dps, 4.5, pm.tower, pm);
+      applyDamage(S, o, pm.burst, pm.tower, { pure: true, silent: true });
+    });
   }
 }
 
@@ -405,17 +481,18 @@ function doRicochet(
   applyHit(cur, curDmg, true);
   const totalBounces = cfg.bounces || 3;
   for (let b = 0; b < totalBounces; b++) {
-    let next: EnemyUnit | null = null;
+    let nextTarget: EnemyUnit | null = null;
     let bd = 4.6;
-    for (const e of S.enemies) {
-      if (e.dead || e.id === cur.id) continue;
-      const d = Math.hypot(e.x - cur.x, e.y - cur.y);
+    forEachEnemyInRadius(S, cur.x, cur.y, 4.6, (e, d2) => {
+      if (e.id === cur.id) return;
       const pen = (hitCount.get(e.id) || 0) * 1.4;
-      if (d + pen < bd) {
-        bd = d + pen;
-        next = e;
+      const score = Math.sqrt(d2) + pen;
+      if (score < bd) {
+        bd = score;
+        nextTarget = e;
       }
-    }
+    });
+    const next = nextTarget as EnemyUnit | null;
     if (!next && cfg.echoBoss && !cur.dead && cur.isBoss && b < Math.ceil(totalBounces * 0.5)) {
       curDmg *= 1 + (cfg.bounceGrow || 0.18);
       const a = b * 1.9 + S.time * 4;
@@ -459,14 +536,40 @@ function doRicochet(
 function acquireTargets(S: GameState, g: GemCell, range: number, maxN = 1): EnemyUnit[] {
   const gx = gxOf(g.c) + 0.5;
   const gy = gyOf(g.c) + 0.5;
-  const list: EnemyUnit[] = [];
-  for (const e of S.enemies) {
-    if (!e.dead && Math.hypot(e.x - gx, e.y - gy) <= range + 0.15) list.push(e);
+  const rad = range + 0.15;
+  if (maxN === 1) {
+    let best: EnemyUnit | null = null;
+    let bestMetric = g.mode === 'strong' ? -1 : 1e9;
+    forEachEnemyInRadius(S, gx, gy, rad, (e, d2) => {
+      if (g.mode === 'strong') {
+        if (e.hp > bestMetric) {
+          bestMetric = e.hp;
+          best = e;
+        }
+      } else if (g.mode === 'close') {
+        if (d2 < bestMetric) {
+          bestMetric = d2;
+          best = e;
+        }
+      } else if (e.left < bestMetric) {
+        bestMetric = e.left;
+        best = e;
+      }
+    });
+    return best ? [best] : [];
   }
+  const list: EnemyUnit[] = [];
+  forEachEnemyInRadius(S, gx, gy, rad, e => {
+    list.push(e);
+  });
   if (!list.length) return [];
   if (g.mode === 'strong') list.sort((a, b) => b.hp - a.hp);
   else if (g.mode === 'close') {
-    list.sort((a, b) => Math.hypot(a.x - gx, a.y - gy) - Math.hypot(b.x - gx, b.y - gy));
+    list.sort((a, b) => {
+      const da = (a.x - gx) * (a.x - gx) + (a.y - gy) * (a.y - gy);
+      const db = (b.x - gx) * (b.x - gx) + (b.y - gy) * (b.y - gy);
+      return da - db;
+    });
   } else list.sort((a, b) => a.left - b.left);
   return list.slice(0, maxN);
 }
@@ -484,9 +587,10 @@ function stepDrones(S: GameState, dt: number): void {
     if (d.cd > 0) d.cd -= dt;
     let target: EnemyUnit | null = null;
     if (S.phase === 'COMBAT' && S.enemies.length) {
-      const list = S.enemies.filter(
-        e => !e.dead && Math.hypot(e.x - ox, e.y - oy) <= st.range + 0.5,
-      );
+      const list: EnemyUnit[] = [];
+      forEachEnemyInRadius(S, ox, oy, st.range + 0.5, e => {
+        list.push(e);
+      });
       if (list.length) {
         list.sort((a, b) => a.left - b.left);
         target = list[d.idx % Math.min(list.length, 4)] || list[0];
@@ -507,14 +611,19 @@ function stepDrones(S: GameState, dt: number): void {
     }
     const dx = gx - d.x;
     const dy = gy - d.y;
-    const dist = Math.hypot(dx, dy);
+    const distSq = dx * dx + dy * dy;
     const spd = target ? (sp.tier === 'immortal' ? 12.0 : 8.2) : 4.5;
-    if (dist > 0.05) {
+    if (distSq > 0.0025) {
+      const dist = Math.sqrt(distSq);
       d.x += (dx / dist) * Math.min(dist, spd * dt);
       d.y += (dy / dist) * Math.min(dist, spd * dt);
       d.ang = Math.atan2(dy, dx);
     }
-    if (target && d.cd <= 0 && Math.hypot(target.x - d.x, target.y - d.y) <= 3.2) {
+    if (
+      target &&
+      d.cd <= 0 &&
+      (target.x - d.x) * (target.x - d.x) + (target.y - d.y) * (target.y - d.y) <= 10.24
+    ) {
       const droneSpd =
         (sp.droneRate || 2.5) *
         (1 + 0.06 * (owner.star || 0)) *
@@ -601,47 +710,35 @@ export function fireTower(S: GameState, g: GemCell): boolean {
       spawnRing(S, p.x, p.y, col, sp.splashR!, 0.45);
       Sound.hit('immortal_sovereign', isCrit);
 
-      for (const e of S.enemies) {
-        if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= sp.splashR!) {
-          addShred(S, e, sp.shred!, 7.0);
-          addSlow(e, sp.slow!, 3.0);
-          addAmp(e, sp.amp!, 4.0);
-          addLunar(e, sp.lunarCrit!, 5.0);
-          addMidas(S, e, sp.midasMult!, 7.0, sp.bossCoin);
-          addMirror(e, sp.mirrorPct!, sp.mirrorDur!, sp.mirrorRad!, sp.mirrorBase! * st.m, g);
-          if (Math.random() < 0.55) addStun(e, sp.stunT!);
-          const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.38 : 1);
-          applyDamage(S, e, dmg * mult * (e.id === p.id ? 1 : 0.72), g, {
-            isCrit: isCrit && e.id === p.id,
-            silent: e.id !== p.id,
+      forEachEnemyInRadius(S, p.x, p.y, sp.splashR!, e => {
+        addShred(S, e, sp.shred!, 7.0);
+        addSlow(e, sp.slow!, 3.0);
+        addAmp(e, sp.amp!, 4.0);
+        addLunar(e, sp.lunarCrit!, 5.0);
+        addMidas(S, e, sp.midasMult!, 7.0, sp.bossCoin);
+        addMirror(e, sp.mirrorPct!, sp.mirrorDur!, sp.mirrorRad!, sp.mirrorBase! * st.m, g);
+        if (Math.random() < 0.55) addStun(e, sp.stunT!);
+        const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.38 : 1);
+        applyDamage(S, e, dmg * mult * (e.id === p.id ? 1 : 0.72), g, {
+          isCrit: isCrit && e.id === p.id,
+          silent: e.id !== p.id,
+          execPct: sp.execPct,
+          execBoss: sp.execBoss,
+        });
+        if (!e.dead) {
+          applyDamage(S, e, crush, g, {
+            pure: true,
+            silent: true,
             execPct: sp.execPct,
             execBoss: sp.execBoss,
           });
-          if (!e.dead) {
-            applyDamage(S, e, crush, g, {
-              pure: true,
-              silent: true,
-              execPct: sp.execPct,
-              execBoss: sp.execBoss,
-            });
-          }
         }
-      }
+      });
       const vis = new Set<number>([p.id]);
       let cur = p;
       let cDmg = dmg * 0.75;
       for (let h = 1; h < (sp.chain || 12); h++) {
-        let next: EnemyUnit | null = null;
-        let bd = 6.5;
-        for (const e of S.enemies) {
-          if (!e.dead && !vis.has(e.id)) {
-            const d = Math.hypot(e.x - cur.x, e.y - cur.y);
-            if (d < bd) {
-              bd = d;
-              next = e;
-            }
-          }
-        }
+        const next = findNearestUnvisited(S, cur.x, cur.y, 6.5, vis);
         if (!next) break;
         vis.add(next.id);
         spawnBeam(S, {
@@ -838,12 +935,18 @@ export function fireTower(S: GameState, g: GemCell): boolean {
         maxLife: 0.24,
       });
       applyDamage(S, p, dmg, g, { isCrit });
-      const refs = S.enemies
-        .filter(e => !e.dead && e.id !== p.id && Math.hypot(e.x - p.x, e.y - p.y) <= 3.6)
-        .sort((a, b) => Math.hypot(a.x - p.x, a.y - p.y) - Math.hypot(b.x - p.x, b.y - p.y))
-        .slice(0, sp.refract);
+      const refs: EnemyUnit[] = [];
+      forEachEnemyInRadius(S, p.x, p.y, 3.6, e => {
+        if (e.id !== p.id) refs.push(e);
+      });
+      refs.sort((a, b) => {
+        const da = (a.x - p.x) * (a.x - p.x) + (a.y - p.y) * (a.y - p.y);
+        const db = (b.x - p.x) * (b.x - p.x) + (b.y - p.y) * (b.y - p.y);
+        return da - db;
+      });
+      const topRefs = refs.slice(0, sp.refract);
       ['#ff8e99', '#ffe18f', '#8ce3c4'].forEach((rc, i) => {
-        const o = refs[i];
+        const o = topRefs[i];
         if (!o) return;
         spawnBeam(S, {
           x1: p.x,
@@ -881,17 +984,7 @@ export function fireTower(S: GameState, g: GemCell): boolean {
       addShred(S, cur, sp.shred!, 5.0);
       applyDamage(S, cur, dmg, g);
       for (let h = 1; h < (sp.chain || 6); h++) {
-        let next: EnemyUnit | null = null;
-        let bd = 3.5;
-        for (const e of S.enemies) {
-          if (!e.dead && !vis.has(e.id)) {
-            const d = Math.hypot(e.x - cur.x, e.y - cur.y);
-            if (d < bd) {
-              bd = d;
-              next = e;
-            }
-          }
-        }
+        const next = findNearestUnvisited(S, cur.x, cur.y, 3.5, vis);
         if (!next) break;
         vis.add(next.id);
         dmg *= 0.93;
@@ -1058,19 +1151,17 @@ export function fireTower(S: GameState, g: GemCell): boolean {
       spawnRing(S, p.x, p.y, '#ff8e70', sp.splashR!, 0.42);
       S.shake = Math.max(S.shake, 4.0);
       Sound.hit('abyssal_judge', false);
-      for (const e of S.enemies) {
-        if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= sp.splashR!) {
-          addStun(e, sp.stunT!);
-          addShred(S, e, sp.shred!, 5.5);
-          const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.35 : 1);
-          applyDamage(S, e, st.dmg * mult * (e.id === p.id ? 1 : 0.72), g, {
-            silent: e.id !== p.id,
-            execPct: sp.execPct,
-            execBoss: sp.execBoss,
-          });
-          if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
-        }
-      }
+      forEachEnemyInRadius(S, p.x, p.y, sp.splashR!, e => {
+        addStun(e, sp.stunT!);
+        addShred(S, e, sp.shred!, 5.5);
+        const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.35 : 1);
+        applyDamage(S, e, st.dmg * mult * (e.id === p.id ? 1 : 0.72), g, {
+          silent: e.id !== p.id,
+          execPct: sp.execPct,
+          execBoss: sp.execBoss,
+        });
+        if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
+      });
     } else if (sp.id === 'aegis_bastion') {
       const { isCrit, dmg } = rollCrit(p);
       spawnBeam(S, {
@@ -1179,21 +1270,19 @@ export function fireTower(S: GameState, g: GemCell): boolean {
       Sound.hit('ragnarok_monolith', false);
       const doExile = g.shotsFired % (sp.exileEvery || 5) === 0;
       if (doExile) spawnRune(S, p.x, p.y, sp.splashR!, '#ff6699', 1.1);
-      for (const e of S.enemies) {
-        if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= sp.splashR!) {
-          addStun(e, sp.stunT!);
-          addShred(S, e, sp.shred!, 6.0);
-          addMirror(e, sp.mirrorPct!, sp.mirrorDur!, sp.mirrorRad!, sp.mirrorBase! * st.m, g);
-          if (doExile) rewindEnemy(S, e, sp.exileDist!, '⚡ 末日放逐!', '#ff8aa8');
-          const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.35 : 1);
-          applyDamage(S, e, st.dmg * mult * (e.id === p.id ? 1 : 0.72), g, {
-            silent: e.id !== p.id,
-            execPct: sp.execPct,
-            execBoss: sp.execBoss,
-          });
-          if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
-        }
-      }
+      forEachEnemyInRadius(S, p.x, p.y, sp.splashR!, e => {
+        addStun(e, sp.stunT!);
+        addShred(S, e, sp.shred!, 6.0);
+        addMirror(e, sp.mirrorPct!, sp.mirrorDur!, sp.mirrorRad!, sp.mirrorBase! * st.m, g);
+        if (doExile) rewindEnemy(S, e, sp.exileDist!, '⚡ 末日放逐!', '#ff8aa8');
+        const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.35 : 1);
+        applyDamage(S, e, st.dmg * mult * (e.id === p.id ? 1 : 0.72), g, {
+          silent: e.id !== p.id,
+          execPct: sp.execPct,
+          execBoss: sp.execBoss,
+        });
+        if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
+      });
       if (g.shotsFired % 3 === 0) {
         S.zones.push({
           kind: 'doomstorm',
@@ -1236,17 +1325,7 @@ export function fireTower(S: GameState, g: GemCell): boolean {
       let cur = p;
       let cDmg = dmg * 0.65;
       for (let h = 1; h < (sp.chain || 5); h++) {
-        let next: EnemyUnit | null = null;
-        let bd = 4.0;
-        for (const e of S.enemies) {
-          if (!e.dead && !vis.has(e.id)) {
-            const d = Math.hypot(e.x - cur.x, e.y - cur.y);
-            if (d < bd) {
-              bd = d;
-              next = e;
-            }
-          }
-        }
+        const next = findNearestUnvisited(S, cur.x, cur.y, 4.0, vis);
         if (!next) break;
         vis.add(next.id);
         spawnBeam(S, {
@@ -1300,9 +1379,9 @@ export function fireTower(S: GameState, g: GemCell): boolean {
           tower: g,
         });
         spawnRune(S, p.x, p.y, 2.6, '#7efce8', 1.1);
-        for (const e of S.enemies) {
-          if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= 2.6) rewindEnemy(S, e, sp.rewindDist!);
-        }
+        forEachEnemyInRadius(S, p.x, p.y, 2.6, e => {
+          rewindEnemy(S, e, sp.rewindDist!);
+        });
       }
     } else if (sp.id === 'genesis_omniprism') {
       const { isCrit, dmg } = rollCrit(p);
@@ -1323,30 +1402,18 @@ export function fireTower(S: GameState, g: GemCell): boolean {
         maxLife: 0.3,
       });
       spawnRing(S, p.x, p.y, col, sp.splashR!, 0.42);
-      for (const e of S.enemies) {
-        if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= sp.splashR!) {
-          addShred(S, e, sp.shred!, 6.5);
-          applyDamage(S, e, dmg * (e.id === p.id ? 1 : 0.62), g, {
-            isCrit: isCrit && e.id === p.id,
-            silent: e.id !== p.id,
-          });
-        }
-      }
+      forEachEnemyInRadius(S, p.x, p.y, sp.splashR!, e => {
+        addShred(S, e, sp.shred!, 6.5);
+        applyDamage(S, e, dmg * (e.id === p.id ? 1 : 0.62), g, {
+          isCrit: isCrit && e.id === p.id,
+          silent: e.id !== p.id,
+        });
+      });
       const vis = new Set<number>([p.id]);
       let cur = p;
       let cDmg = dmg * 0.62;
       for (let h = 1; h < (sp.chain || 6); h++) {
-        let next: EnemyUnit | null = null;
-        let bd = 4.6;
-        for (const e of S.enemies) {
-          if (!e.dead && !vis.has(e.id)) {
-            const d = Math.hypot(e.x - cur.x, e.y - cur.y);
-            if (d < bd) {
-              bd = d;
-              next = e;
-            }
-          }
-        }
+        const next = findNearestUnvisited(S, cur.x, cur.y, 4.6, vis);
         if (!next) break;
         vis.add(next.id);
         spawnBeam(S, {
@@ -1510,25 +1577,23 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
       addDecal(S, p.tx, p.ty, sp.splashR! * 0.78, 'scorch');
       S.shake = Math.max(S.shake, 3.5);
     }
-    for (const e of S.enemies) {
-      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= sp.splashR!) {
-        if (sp.midasMult) addMidas(S, e, sp.midasMult, 6.5, sp.bossCoin || 0);
-        if (sp.shred) addShred(S, e, sp.shred, 5.5);
-        if (sp.slow) addSlow(e, sp.slow, 2.5);
-        if (sp.burnDps) {
-          e.burnDps = Math.max(e.burnDps, sp.burnDps * st.m * st.techDot);
-          e.burnT = Math.max(e.burnT, 3.8);
-          e.burnTower = g;
-        }
-        const fd = dmg * execMult(e, sp.execScale || 0) * (e === t ? 1 : 0.72);
-        applyDamage(S, e, fd, g, {
-          isCrit: isCrit && e === t,
-          silent: e !== t,
-          execPct: sp.execPct || 0,
-          execBoss: sp.execBoss,
-        });
+    forEachEnemyInRadius(S, p.tx, p.ty, sp.splashR!, e => {
+      if (sp.midasMult) addMidas(S, e, sp.midasMult, 6.5, sp.bossCoin || 0);
+      if (sp.shred) addShred(S, e, sp.shred, 5.5);
+      if (sp.slow) addSlow(e, sp.slow, 2.5);
+      if (sp.burnDps) {
+        e.burnDps = Math.max(e.burnDps, sp.burnDps * st.m * st.techDot);
+        e.burnT = Math.max(e.burnT, 3.8);
+        e.burnTower = g;
       }
-    }
+      const fd = dmg * execMult(e, sp.execScale || 0) * (e === t ? 1 : 0.72);
+      applyDamage(S, e, fd, g, {
+        isCrit: isCrit && e === t,
+        silent: e !== t,
+        execPct: sp.execPct || 0,
+        execBoss: sp.execBoss,
+      });
+    });
     return;
   }
 
@@ -1537,18 +1602,16 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
     spawnRing(S, p.tx, p.ty, '#c99cff', sp.splashR!, 0.38);
     spawnShards(S, p.tx, p.ty, 0.4, '#e0c7ff', 12);
     S.shake = Math.max(S.shake, 3.0);
-    for (const e of S.enemies) {
-      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= sp.splashR!) {
-        addStun(e, sp.stunT!);
-        addShred(S, e, sp.shred!, 5.0);
-        const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.38 : 1);
-        applyDamage(S, e, dmg * (e === t ? 1 : 0.72), g, {
-          isCrit: isCrit && e === t,
-          silent: e !== t,
-        });
-        if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
-      }
-    }
+    forEachEnemyInRadius(S, p.tx, p.ty, sp.splashR!, e => {
+      addStun(e, sp.stunT!);
+      addShred(S, e, sp.shred!, 5.0);
+      const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.38 : 1);
+      applyDamage(S, e, dmg * (e === t ? 1 : 0.72), g, {
+        isCrit: isCrit && e === t,
+        silent: e !== t,
+      });
+      if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
+    });
     return;
   }
 
@@ -1570,15 +1633,13 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
       shred: sp.shred,
       tower: g,
     });
-    for (const e of S.enemies) {
-      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= sp.splashR!) {
-        addShred(S, e, sp.shred!, 5.5);
-        applyDamage(S, e, dmg * (e === t ? 1 : 0.72), g, {
-          isCrit: isCrit && e === t,
-          silent: e !== t,
-        });
-      }
-    }
+    forEachEnemyInRadius(S, p.tx, p.ty, sp.splashR!, e => {
+      addShred(S, e, sp.shred!, 5.5);
+      applyDamage(S, e, dmg * (e === t ? 1 : 0.72), g, {
+        isCrit: isCrit && e === t,
+        silent: e !== t,
+      });
+    });
     return;
   }
 
@@ -1588,17 +1649,15 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
     addDecal(S, p.tx, p.ty, sp.splashR! * 0.72, 'scorch');
     spawnShards(S, p.tx, p.ty, 0.35, '#ffbe78', 10);
     S.shake = Math.max(S.shake, 2.2);
-    for (const e of S.enemies) {
-      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= sp.splashR!) {
-        e.burnDps = Math.max(e.burnDps, sp.burnDps! * st.m * st.techDot);
-        e.burnT = Math.max(e.burnT, 3.5);
-        e.burnTower = g;
-        applyDamage(S, e, dmg * (e === t ? 1 : 0.72), g, {
-          isCrit: isCrit && e === t,
-          silent: e !== t,
-        });
-      }
-    }
+    forEachEnemyInRadius(S, p.tx, p.ty, sp.splashR!, e => {
+      e.burnDps = Math.max(e.burnDps, sp.burnDps! * st.m * st.techDot);
+      e.burnT = Math.max(e.burnT, 3.5);
+      e.burnTower = g;
+      applyDamage(S, e, dmg * (e === t ? 1 : 0.72), g, {
+        isCrit: isCrit && e === t,
+        silent: e !== t,
+      });
+    });
     return;
   }
 
@@ -1613,12 +1672,10 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
       tower: g,
       col: '#b07ff0',
     };
-    for (const e of S.enemies) {
-      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= sp.splashR!) {
-        addPoison(S, e, sp.poisonDps! * st.m, 4.8, g, pm);
-        applyDamage(S, e, dmg, g, { isCrit: isCrit && e === t, silent: e !== t });
-      }
-    }
+    forEachEnemyInRadius(S, p.tx, p.ty, sp.splashR!, e => {
+      addPoison(S, e, sp.poisonDps! * st.m, 4.8, g, pm);
+      applyDamage(S, e, dmg, g, { isCrit: isCrit && e === t, silent: e !== t });
+    });
     return;
   }
 
@@ -1639,14 +1696,12 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
     spawnRing(S, p.tx, p.ty, E.hi, rad, 0.28);
     addDecal(S, p.tx, p.ty, rad * 0.6, 'scorch');
     spawnShards(S, p.tx, p.ty, 0.3, E.hi, 5);
-    for (const e of S.enemies) {
-      if (!e.dead && Math.hypot(e.x - p.tx, e.y - p.ty) <= rad) {
-        applyDamage(S, e, dmg * (e.fly ? 0.65 : 1) * (e === t ? 1 : E.splashK!), g, {
-          isCrit: isCrit && e === t,
-          silent: e !== t,
-        });
-      }
-    }
+    forEachEnemyInRadius(S, p.tx, p.ty, rad, e => {
+      applyDamage(S, e, dmg * (e.fly ? 0.65 : 1) * (e === t ? 1 : E.splashK!), g, {
+        isCrit: isCrit && e === t,
+        silent: e !== t,
+      });
+    });
   } else if (p.kind === 'sapphire') {
     if (t) {
       addSlow(t, E.slow![q], E.slowT!);
@@ -1783,30 +1838,39 @@ export function stepSim(S: GameState, dt: number): boolean {
 
   if (S.phase !== 'COMBAT') return false;
 
+  rebuildEnemyGrid(S.enemies);
+
   for (let i = S.zones.length - 1; i >= 0; i--) {
     const z = S.zones[i];
     z.life -= dt;
     if (z.kind === 'storm' || z.kind === 'doomstorm') {
       const isDoom = z.kind === 'doomstorm';
       let near: EnemyUnit | null = null;
-      let bd = 99;
-      for (const e of S.enemies) {
+      let bdSq = 99 * 99;
+      for (let ei = 0; ei < S.enemies.length; ei++) {
+        const e = S.enemies[ei];
         if (!e.dead) {
-          const d = Math.hypot(e.x - z.x, e.y - z.y);
-          if (d < bd) {
-            bd = d;
+          const dx = e.x - z.x;
+          const dy = e.y - z.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bdSq) {
+            bdSq = d2;
             near = e;
           }
         }
       }
-      if (near && bd > 0.25) {
+      if (near && bdSq > 0.0625) {
+        const bd = Math.sqrt(bdSq);
         z.x += ((near.x - z.x) / bd) * Math.min(bd, 2.5 * dt);
         z.y += ((near.y - z.y) / bd) * Math.min(bd, 2.5 * dt);
       }
       z.zapT = (z.zapT || 0) - dt;
       if (z.zapT <= 0) {
         z.zapT = isDoom ? 0.22 : 0.25;
-        const victims = S.enemies.filter(e => !e.dead && Math.hypot(e.x - z.x, e.y - z.y) <= z.r);
+        const victims: EnemyUnit[] = [];
+        forEachEnemyInRadius(S, z.x, z.y, z.r, e => {
+          victims.push(e);
+        });
         if (victims.length) {
           Sound.stormZap();
           for (let k = 0; k < Math.min(isDoom ? 2 : 1, victims.length); k++) {
@@ -1833,23 +1897,19 @@ export function stepSim(S: GameState, dt: number): boolean {
         }
       }
     } else {
-      for (const e of S.enemies) {
-        if (!e.dead && Math.hypot(e.x - z.x, e.y - z.y) <= z.r) {
-          if (z.slow) addSlow(e, z.slow, 0.35);
-          if (z.shred) addShred(S, e, z.shred, 1.5);
-          if (z.dps) applyDamage(S, e, z.dps * dt, z.tower, { pure: z.kind !== 'solar', silent: true });
-        }
-      }
+      forEachEnemyInRadius(S, z.x, z.y, z.r, e => {
+        if (z.slow) addSlow(e, z.slow, 0.35);
+        if (z.shred) addShred(S, e, z.shred, 1.5);
+        if (z.dps) applyDamage(S, e, z.dps * dt, z.tower, { pure: z.kind !== 'solar', silent: true });
+      });
     }
     if (z.life <= 0) {
       if (z.implosion) {
         spawnRing(S, z.x, z.y, z.kind === 'oblivion' ? '#d49eff' : '#8fd8ff', z.r * 1.25, 0.45);
         spawnShards(S, z.x, z.y, 0.4, '#d9bdff', 14);
-        for (const e of S.enemies) {
-          if (!e.dead && Math.hypot(e.x - z.x, e.y - z.y) <= z.r * 1.15) {
-            applyDamage(S, e, z.implosion, z.tower, { pure: true, silent: true });
-          }
-        }
+        forEachEnemyInRadius(S, z.x, z.y, z.r * 1.15, e => {
+          applyDamage(S, e, z.implosion!, z.tower, { pure: true, silent: true });
+        });
       }
       S.zones.splice(i, 1);
     }
@@ -1992,6 +2052,9 @@ export function stepSim(S: GameState, dt: number): boolean {
     }
   }
 
+  // Rebuild 23x23 spatial grid after movement for fast tower targeting & projectile splashes
+  rebuildEnemyGrid(S.enemies);
+
   for (let i = 0; i < CELLS; i++) {
     const g = S.cells[i];
     if (!g || g.type !== 'GEM' || g.cand) continue;
@@ -2078,7 +2141,7 @@ export function stepSim(S: GameState, dt: number): boolean {
         'good',
       );
       S.wave++;
-      S.risk = 0;
+      // Keep selected risk mode (稳健/贪婪/赌命) persistent across waves until manually changed
       newRoundSlots(S);
     }
     refreshAuras(S);

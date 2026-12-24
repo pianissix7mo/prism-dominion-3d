@@ -562,45 +562,44 @@ export class MaterialPool {
     );
   }
 
-  createMandalaShader(colHex: string): THREE.ShaderMaterial {
-    return this.track(
-      new THREE.ShaderMaterial({
-        transparent: true,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-        blending: THREE.AdditiveBlending,
-        uniforms: {
-          uTime: { value: 0 },
-          uAlpha: { value: 0.9 },
-          uCol: { value: new THREE.Color(colHex) },
-        },
-        vertexShader: /* glsl */ `
-          varying vec2 vUv;
-          void main() {
-            vUv = uv;
-            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-          }
-        `,
-        fragmentShader: /* glsl */ `
-          uniform float uTime;
-          uniform float uAlpha;
-          uniform vec3 uCol;
-          varying vec2 vUv;
-          void main() {
-            vec2 p = (vUv - 0.5) * 2.0;
-            float r = length(p);
-            if (r > 1.0) discard;
-            float a = atan(p.y, p.x) + uTime * 0.85;
-            float outer = smoothstep(0.035, 0.0, abs(r - 0.92));
-            float mid = smoothstep(0.025, 0.0, abs(r - 0.62));
-            float star = smoothstep(0.04, 0.0, abs(r - (0.62 + 0.26 * cos(a * 6.0))));
-            float spokes = smoothstep(0.06, 0.0, abs(sin(a * 6.0))) * smoothstep(0.92, 0.2, r) * smoothstep(0.18, 0.28, r);
-            float intensity = clamp(outer + mid * 0.85 + star * 0.9 + spokes * 0.4, 0.0, 1.4);
-            gl_FragColor = vec4(uCol * 1.45, intensity * uAlpha);
-          }
-        `,
-      }),
-    );
+  createMandalaShader(colHex: string, trackInPool = true): THREE.ShaderMaterial {
+    const mat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: { value: 0 },
+        uAlpha: { value: 0.9 },
+        uCol: { value: new THREE.Color(colHex) },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform float uAlpha;
+        uniform vec3 uCol;
+        varying vec2 vUv;
+        void main() {
+          vec2 p = (vUv - 0.5) * 2.0;
+          float r = length(p);
+          if (r > 1.0) discard;
+          float a = atan(p.y, p.x) + uTime * 0.85;
+          float outer = smoothstep(0.035, 0.0, abs(r - 0.92));
+          float mid = smoothstep(0.025, 0.0, abs(r - 0.62));
+          float star = smoothstep(0.04, 0.0, abs(r - (0.62 + 0.26 * cos(a * 6.0))));
+          float spokes = smoothstep(0.06, 0.0, abs(sin(a * 6.0))) * smoothstep(0.92, 0.2, r) * smoothstep(0.18, 0.28, r);
+          float intensity = clamp(outer + mid * 0.85 + star * 0.9 + spokes * 0.4, 0.0, 1.4);
+          gl_FragColor = vec4(uCol * 1.45, intensity * uAlpha);
+        }
+      `,
+    });
+    return trackInPool ? this.track(mat) : mat;
   }
 
   createRuneBridgeFlowShader(): THREE.ShaderMaterial {
