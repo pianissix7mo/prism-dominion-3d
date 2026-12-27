@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { QUAL, gridToWorldX, gridToWorldZ, gxOf, gyOf } from '../data/constants';
+import { CELLS, QUAL, gridToWorldX, gridToWorldZ, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS } from '../data/elements';
 import { SPECIALS } from '../data/specials';
 import type { GameState, GemCell } from '../sim/state';
@@ -24,31 +24,38 @@ export class CrystalTowerManager {
   private sharedRingGeos: THREE.TorusGeometry[] = [];
   private sharedSatGeo: THREE.OctahedronGeometry;
   private sharedMandalaGeo: THREE.PlaneGeometry;
-  private sharedPedestalLow: THREE.CylinderGeometry;
-  private sharedPedestalMid: THREE.CylinderGeometry;
-  private sharedPedestalHex: THREE.CylinderGeometry;
-  private sharedPedestalShrine: THREE.CylinderGeometry;
   private sharedStarGeo: THREE.OctahedronGeometry;
   private lastBoardVersion = -1;
   private activePointLights = 0;
+  private accents = new Map<THREE.BufferGeometry, THREE.InstancedMesh>();
+  private world = new THREE.Matrix4();
+  private satelliteMat = new THREE.MeshBasicMaterial({ toneMapped: false });
+  private accentTint = new THREE.Color();
   private seenIds = new Set<number>();
   private toRemove: number[] = [];
 
   constructor(private mats: MaterialPool) {
     this.sharedSatGeo = new THREE.OctahedronGeometry(0.14, 0);
     this.sharedMandalaGeo = new THREE.PlaneGeometry(1, 1);
-    this.sharedPedestalLow = new THREE.CylinderGeometry(0.36, 0.44, 0.16, 6);
-    this.sharedPedestalMid = new THREE.CylinderGeometry(0.34, 0.44, 0.24, 8);
-    this.sharedPedestalHex = new THREE.CylinderGeometry(0.42, 0.48, 0.3, 6);
-    this.sharedPedestalShrine = new THREE.CylinderGeometry(0.46, 0.52, 0.34, 8);
     this.sharedStarGeo = new THREE.OctahedronGeometry(0.08, 0);
     this.sharedRingGeos = [
-      new THREE.TorusGeometry(0.52, 0.024, 8, 28),
-      new THREE.TorusGeometry(0.68, 0.026, 8, 32),
-      new THREE.TorusGeometry(0.86, 0.03, 8, 36),
-      new THREE.TorusGeometry(1.06, 0.032, 8, 40),
+      new THREE.TorusGeometry(0.52, 0.024, 5, 24),
+      new THREE.TorusGeometry(0.68, 0.026, 5, 28),
+      new THREE.TorusGeometry(0.86, 0.03, 5, 32),
+      new THREE.TorusGeometry(1.06, 0.032, 5, 36),
     ];
     this.buildCrystalGeometries();
+    const batch = (geo: THREE.BufferGeometry, mat: THREE.Material, capacity: number) => {
+      const mesh = new THREE.InstancedMesh(geo, mat, capacity);
+      mesh.count = 0;
+      mesh.frustumCulled = false;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.group.add(mesh);
+      this.accents.set(geo,mesh);
+    };
+    this.sharedRingGeos.forEach((geo,i) => batch(geo, i%2 ? mats.ringPlatinum : mats.ringGold,CELLS));
+    batch(this.sharedStarGeo,mats.ringGold,CELLS*6);
+    batch(this.sharedSatGeo,this.satelliteMat,CELLS*6);
   }
 
   private buildCrystalGeometries(): void {
@@ -121,47 +128,7 @@ export class CrystalTowerManager {
       g.elem === 'opal' ||
       g.elem === 'pearl';
 
-    // 1. Pedestal architecture by tier & quality
-    if (tier === 'base') {
-      const pedGeo = g.q >= 2 ? this.sharedPedestalMid : this.sharedPedestalLow;
-      const pedMat = g.q >= 3 ? this.mats.pedestalGold : this.mats.pedestalStone;
-      const ped = new THREE.Mesh(pedGeo, pedMat);
-      ped.position.y = g.q >= 2 ? 0.12 : 0.08;
-      ped.castShadow = true;
-      ped.receiveShadow = true;
-      root.add(ped);
-      if (g.q >= 2) {
-        const trim = new THREE.Mesh(
-          this.sharedRingGeos[0],
-          g.q >= 3 ? this.mats.ringGold : this.mats.ringPlatinum,
-        );
-        trim.rotation.x = Math.PI / 2;
-        trim.scale.setScalar(0.76);
-        trim.position.y = 0.24;
-        root.add(trim);
-      }
-    } else if (tier === 'legendary') {
-      const shrine = new THREE.Mesh(this.sharedPedestalHex, this.mats.pedestalStone);
-      shrine.position.y = 0.15;
-      shrine.castShadow = true;
-      root.add(shrine);
-      const cap = new THREE.Mesh(this.sharedPedestalLow, this.mats.pedestalGold);
-      cap.position.y = 0.34;
-      root.add(cap);
-    } else if (tier === 'mythic') {
-      const shrine = new THREE.Mesh(this.sharedPedestalShrine, this.mats.pedestalGold);
-      shrine.position.y = 0.17;
-      shrine.castShadow = true;
-      root.add(shrine);
-    } else {
-      // Eternal & Immortal floating sanctuary altar
-      const shrine = new THREE.Mesh(this.sharedPedestalShrine, this.mats.pedestalGold);
-      shrine.scale.set(1.12, 1.15, 1.12);
-      shrine.position.y = 0.2;
-      shrine.castShadow = true;
-      root.add(shrine);
-    }
-
+    // Pedestals are batched in InstancedEntities, including the corner spires.
     // 2. Main faceted PBR crystal + inner emissive core
     const crystalPivot = new THREE.Group();
     const scaleQ =
@@ -358,6 +325,11 @@ export class CrystalTowerManager {
       root.add(pip);
     }
 
+    // Use the local transforms for animation; draw repeated ornaments in batches.
+    root.updateMatrix();
+    for (const child of root.children) {
+      if (child instanceof THREE.Mesh && this.accents.has(child.geometry)) child.visible = false;
+    }
     this.group.add(root);
     return {
       sig: this.towerSignature(g),
@@ -388,6 +360,7 @@ export class CrystalTowerManager {
   }
 
   syncAndAnimate(S: GameState, time: number, dt: number): void {
+    for (const batch of this.accents.values()) batch.count = 0;
     const needSync = S.boardVersion !== this.lastBoardVersion;
     if (needSync) this.seenIds.clear();
 
@@ -434,11 +407,29 @@ export class CrystalTowerManager {
         );
         s.mesh.rotation.y = -a * 2;
       }
+      for (const child of vis.root.children) {
+        if (!(child instanceof THREE.Mesh) || child.visible) continue;
+        const batch = this.accents.get(child.geometry);
+        if (!batch) continue;
+        child.updateMatrix();
+        batch.setMatrixAt(batch.count, this.world.multiplyMatrices(vis.root.matrix,child.matrix));
+        if (batch.material === this.satelliteMat) {
+          batch.setColorAt(batch.count,this.accentTint.copy(child.material.color).multiplyScalar(1.6));
+        }
+        batch.count++;
+      }
       for (const m of vis.mandalas) {
         m.mat.uniforms.uTime.value = time * m.speed;
       }
     }
 
+    for (const batch of this.accents.values()) {
+      if (!batch.count) continue;
+      batch.instanceMatrix.clearUpdateRanges();
+      batch.instanceMatrix.addUpdateRange(0,batch.count*16);
+      batch.instanceMatrix.needsUpdate = true;
+      if (batch.instanceColor && needSync) batch.instanceColor.needsUpdate = true;
+    }
     if (needSync) {
       this.toRemove.length = 0;
       for (const id of this.visuals.keys()) {
@@ -455,12 +446,10 @@ export class CrystalTowerManager {
     for (const id of Array.from(this.visuals.keys())) this.removeVisual(id);
     for (const g of this.geos.values()) g.dispose();
     for (const r of this.sharedRingGeos) r.dispose();
+    for (const batch of this.accents.values()) batch.dispose();
+    this.satelliteMat.dispose();
     this.sharedSatGeo.dispose();
     this.sharedMandalaGeo.dispose();
-    this.sharedPedestalLow.dispose();
-    this.sharedPedestalMid.dispose();
-    this.sharedPedestalHex.dispose();
-    this.sharedPedestalShrine.dispose();
     this.sharedStarGeo.dispose();
   }
 }

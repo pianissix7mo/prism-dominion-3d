@@ -36,8 +36,8 @@ export interface EngineCallbacks {
 const FIXED_SIM_DT = 1 / 60;
 const MAX_SUB_STEPS = 8;
 
-const DIORAMA_POS = new THREE.Vector3(-4.2, 27.2, 29.8);
-const DIORAMA_TARGET = new THREE.Vector3(-3.0, -1.6, 1.2);
+const DIORAMA_POS = new THREE.Vector3(-2.15, 28.5, 31.5);
+const DIORAMA_TARGET = new THREE.Vector3(-2.15, -1.0, 1.2);
 
 const TOPDOWN_POS = new THREE.Vector3(-1.4, 39.8, 2.8);
 const TOPDOWN_TARGET = new THREE.Vector3(-1.4, 0, 0);
@@ -430,6 +430,7 @@ export class PrismEngine {
 
   setQuality(mode: QualityMode): void {
     this.quality = mode;
+    this.mats.setRefraction(mode !== 'low');
     this.renderScale = 1;
     this.stableWindows = this.sampleFrames = this.sampleTime = 0;
     this.renderer.transmissionResolutionScale = mode === 'high' ? 0.5 : 0.25;
@@ -646,7 +647,7 @@ export class PrismEngine {
     let shakeOffX = 0;
     let shakeOffY = 0;
     if (S.shake > 0.1 && !this.isTitleMode) {
-      const mag = S.shake * 0.032;
+      const mag = S.shake * 0.009;
       shakeOffX = (Math.random() - 0.5) * mag;
       shakeOffY = (Math.random() - 0.5) * mag;
       this.camera.position.x += shakeOffX;

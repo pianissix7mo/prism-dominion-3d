@@ -1,10 +1,12 @@
+import { guardian, prospector, rampart, shrine } from './temple';
+import { concealed, warded } from '../sim/invasion';
 import * as THREE from 'three';
 import { CELLS, gridToWorldX, gridToWorldZ, gxOf, gyOf } from '../data/constants';
 import { BLUEPRINTS } from '../data/blueprints';
 import type { GameState } from '../sim/state';
 import type { MaterialPool } from './materials';
 
-const MAX_WALLS = 420;
+const MAX_WALLS = CELLS;
 const MAX_ENEMIES = 320;
 const MAX_DRONES = 96;
 const MAX_MINERS = 40;
@@ -24,13 +26,20 @@ const COL_SLOW = new THREE.Color(0x55d6ff);
 const COL_POISON = new THREE.Color(0xb066ff);
 const COL_MIDAS = new THREE.Color(0xffe066);
 const COL_WHITE = new THREE.Color(0xffffff);
-const COL_WALL_NORMAL = new THREE.Color('#aab4cc');
+const COL_WALL_NORMAL = new THREE.Color('#eefaff');
 const COL_WALL_STAR = new THREE.Color('#f0ca6e');
 
 export class InstancedEntities {
   readonly group = new THREE.Group();
 
-  private floorMesh: THREE.InstancedMesh;
+  private links: THREE.InstancedMesh;
+  private shrines: THREE.InstancedMesh;
+  private arms: THREE.InstancedMesh;
+  private legs: THREE.InstancedMesh;
+  private wings: THREE.InstancedMesh;
+  private helms: THREE.InstancedMesh;
+  private joint = new THREE.Object3D();
+  private transform = new THREE.Matrix4();
   private wallMesh: THREE.InstancedMesh;
   private enemyMesh: THREE.InstancedMesh;
   private bossCrownMesh: THREE.InstancedMesh;
@@ -50,38 +59,27 @@ export class InstancedEntities {
   private lastWallBpId: string | null = '__init__';
 
   constructor(private mats: MaterialPool) {
-    // 1. 529 Obsidian Altar Floor Tiles -> 1 Draw Call
-    const tileGeo = this.trackGeo(new THREE.BoxGeometry(0.95, 0.12, 0.95));
-    this.floorMesh = new THREE.InstancedMesh(tileGeo, this.mats.obsidianFloor, CELLS);
-    this.floorMesh.receiveShadow = true;
-    this.floorMesh.frustumCulled = false;
-    this.initFloorTiles();
-    this.group.add(this.floorMesh);
-
-    // 2. Basalt Maze Walls -> 1 Draw Call
-    const wallGeo = this.trackGeo(new THREE.BoxGeometry(0.88, 0.56, 0.88));
-    this.wallMesh = new THREE.InstancedMesh(wallGeo, this.mats.basaltWall, MAX_WALLS);
-    this.wallMesh.castShadow = true;
-    this.wallMesh.receiveShadow = true;
-    this.wallMesh.frustumCulled = false;
-    this.wallMesh.count = 0;
-    this.group.add(this.wallMesh);
-
-    // 3. Enemies -> InstancedMesh (faceted armored golems/wyrms)
-    const enemyGeo = this.trackGeo(new THREE.OctahedronGeometry(0.32, 0));
-    const enemyMat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        roughness: 0.34,
-        metalness: 0.42,
-        flatShading: true,
-      }),
-    );
-    this.enemyMesh = new THREE.InstancedMesh(enemyGeo, enemyMat, MAX_ENEMIES);
+    const floor = new THREE.Mesh(this.trackGeo(new THREE.PlaneGeometry(23,23)), mats.obsidianFloor);
+    floor.rotation.x = -Math.PI/2;
+    floor.receiveShadow = true;
+    this.group.add(floor);
+    const batch = (geometry: THREE.BufferGeometry, capacity: number) => {
+      const mesh = new THREE.InstancedMesh(this.trackGeo(geometry), mats.basaltWall, capacity);
+      mesh.count = 0;
+      mesh.frustumCulled = false;
+      this.group.add(mesh);
+      return mesh;
+    };
+    this.arms = batch(guardian('arm'), MAX_ENEMIES*2);
+    this.legs = batch(guardian('leg'), MAX_ENEMIES*2);
+    this.wings = batch(guardian('wing'), MAX_ENEMIES*2);
+    this.helms = batch(guardian('helm'), 16);
+    this.shrines = batch(shrine(), CELLS);
+    this.links = batch(rampart(true), CELLS*2);
+    this.wallMesh = batch(rampart(), MAX_WALLS);
+    this.wallMesh.castShadow = this.wallMesh.receiveShadow = true;
+    this.enemyMesh = batch(guardian('body'), MAX_ENEMIES);
     this.enemyMesh.castShadow = true;
-    this.enemyMesh.frustumCulled = false;
-    this.enemyMesh.count = 0;
-    this.group.add(this.enemyMesh);
 
     // Boss glowing halo rings
     const crownGeo = this.trackGeo(new THREE.TorusGeometry(0.55, 0.055, 8, 24));
@@ -132,9 +130,10 @@ export class InstancedEntities {
     this.group.add(this.droneMesh);
 
     // 5. Quarry Mining Golems & Carried Glowing Ore Blocks
-    const minerGeo = this.trackGeo(new THREE.BoxGeometry(0.36, 0.42, 0.36));
+    const minerGeo = this.trackGeo(prospector());
     const minerMat = this.trackMat(
       new THREE.MeshStandardMaterial({
+        vertexColors: true,
         color: 0xffffff,
         roughness: 0.45,
         metalness: 0.7,
@@ -197,38 +196,36 @@ export class InstancedEntities {
     return m;
   }
 
-  private initFloorTiles(): void {
-    const cEven = new THREE.Color('#8e9ab8');
-    const cOdd = new THREE.Color('#7783a1');
-    for (let i = 0; i < CELLS; i++) {
-      const gx = gxOf(i);
-      const gy = gyOf(i);
-      const wx = gridToWorldX(gx + 0.5);
-      const wz = gridToWorldZ(gy + 0.5);
-      const hJitter = ((gx * 17 + gy * 31) % 7) * 0.004 - 0.012;
-      this.dummy.position.set(wx, -0.06 + hJitter, wz);
-      this.dummy.rotation.set(0, 0, 0);
-      this.dummy.scale.set(1, 1, 1);
-      this.dummy.updateMatrix();
-      this.floorMesh.setMatrixAt(i, this.dummy.matrix);
-      this.floorMesh.setColorAt(i, (gx + gy) % 2 === 0 ? cEven : cOdd);
-    }
-    this.floorMesh.instanceMatrix.needsUpdate = true;
-    if (this.floorMesh.instanceColor) this.floorMesh.instanceColor.needsUpdate = true;
-  }
-
   private syncWalls(S: GameState): void {
     const bp = S.activeBpId ? BLUEPRINTS[S.activeBpId] : null;
+    this.shrines.count = this.links.count = 0;
     let count = 0;
     for (let i = 0; i < CELLS && count < MAX_WALLS; i++) {
       const cell = S.cells[i];
-      if (!cell || cell.type !== 'WALL') continue;
+      if (!cell) continue;
       const gx = gxOf(i);
       const gy = gyOf(i);
       const wx = gridToWorldX(gx + 0.5);
       const wz = gridToWorldZ(gy + 0.5);
+      if (cell.type === 'GEM') {
+        const height = cell.specId ? 1.16 : .58 + cell.q * .1;
+        this.dummy.position.set(wx,0,wz);
+        this.dummy.rotation.set(0,0,0);
+        this.dummy.scale.set(.96,height,.96);
+        this.dummy.updateMatrix();
+        this.shrines.setMatrixAt(this.shrines.count++,this.dummy.matrix);
+        continue;
+      }
+      for (const offset of [1,23]) {
+        if ((offset === 1 && gx === 22) || S.cells[i+offset]?.type !== 'WALL') continue;
+        this.dummy.position.set(wx + (offset===1 ? .5 : 0),0,wz + (offset===1 ? 0 : .5));
+        this.dummy.rotation.set(0,offset===1 ? Math.PI/2 : 0,0);
+        this.dummy.scale.setScalar(1);
+        this.dummy.updateMatrix();
+        this.links.setMatrixAt(this.links.count++,this.dummy.matrix);
+      }
       const hScale = 0.92 + ((gx * 13 + gy * 29) % 5) * 0.04;
-      this.dummy.position.set(wx, 0.28 * hScale, wz);
+      this.dummy.position.set(wx, 0, wz);
       this.dummy.rotation.set(0, 0, 0);
       this.dummy.scale.set(1, hScale, 1);
       this.dummy.updateMatrix();
@@ -237,6 +234,8 @@ export class InstancedEntities {
       this.wallMesh.setColorAt(count, isTowerSlot ? COL_WALL_STAR : COL_WALL_NORMAL);
       count++;
     }
+    this.shrines.instanceMatrix.needsUpdate = true;
+    this.links.instanceMatrix.needsUpdate = true;
     this.wallMesh.count = count;
     this.wallMesh.instanceMatrix.needsUpdate = true;
     if (this.wallMesh.instanceColor) this.wallMesh.instanceColor.needsUpdate = true;
@@ -251,6 +250,7 @@ export class InstancedEntities {
     }
 
     // 2. Sync enemies + boss crowns + flying shadows
+    this.arms.count = this.legs.count = this.wings.count = this.helms.count = 0;
     let eCount = 0;
     let crownCount = 0;
     let flyCount = 0;
@@ -261,8 +261,8 @@ export class InstancedEntities {
       const wz = gridToWorldZ(e.y);
       const hover = e.fly
         ? 1.75 + Math.sin(time * 5.2 + e.id) * 0.16
-        : 0.38 + Math.abs(Math.sin(time * 7.0 + e.id)) * 0.08;
-      const sc = e.isBoss ? (e.enraged ? 2.16 : 1.85) : e.kind === 'armor' ? 1.15 : e.kind === 'fast' ? 0.85 : 1.0;
+        : (e.isBoss ? 1.16 : .49) + Math.abs(Math.sin(e.dist * 4.5)) * .05;
+      const sc = e.isBoss ? (e.lastStand ? 3.1 : e.enraged ? 2.7 : 2.3) : e.trait ? 1.32 : e.kind === 'armor' ? 1.15 : e.kind === 'fast' ? 0.85 : 1.0;
 
       this.dummy.position.set(wx, hover, wz);
       this.dummy.rotation.set(
@@ -277,9 +277,18 @@ export class InstancedEntities {
       );
       this.dummy.updateMatrix();
       this.enemyMesh.setMatrixAt(eCount, this.dummy.matrix);
+      const stride = Math.sin(e.dist * 4.5) * .62;
+      for (const side of [-1,1]) {
+        this.limb(this.arms,side*.277,.139,0,-stride*side,0,side*.16);
+        if (e.fly) this.limb(this.wings,side*.18,.18,-.08,0,side<0 ? Math.PI : 0,Math.sin(time*11+e.id)*.62);
+        else this.limb(this.legs,side*.11,-.15,0,stride*side,0,0);
+      }
+      if (e.isBoss) this.helms.setMatrixAt(this.helms.count++,this.dummy.matrix);
 
       // Color reflects type + status effects (hitFlash, frost slow, poison, midas gold) — zero GC alloc
       this.tmpColor.setHex(e.shield ? 0x65dfff : e.enraged ? 0xff682f : ENEMY_COLORS[e.kind] || 0x9aa4b8);
+      if (e.trait) this.tmpColor.setHex(concealed(e) ? 0x392f59 : warded(e) ? 0x42eaff : 0xff9135);
+      if (e.invulnerable > 0) this.tmpColor.setHex(0xffee77);
       if (e.slowT > 0) this.tmpColor.lerp(COL_SLOW, 0.5);
       if (e.poisons.length > 0) this.tmpColor.lerp(COL_POISON, 0.45);
       if (e.midasT > 0) this.tmpColor.lerp(COL_MIDAS, 0.45);
@@ -288,7 +297,7 @@ export class InstancedEntities {
       eCount++;
 
       if (e.isBoss && crownCount < 16) {
-        this.dummy.position.set(wx, hover + 0.65, wz);
+        this.dummy.position.set(wx, hover + sc * .8, wz);
         this.dummy.rotation.set(Math.PI / 2, 0, time * 2.5);
         this.dummy.scale.set(1.25, 1.25, 1.25);
         this.dummy.updateMatrix();
@@ -302,6 +311,9 @@ export class InstancedEntities {
         this.dummy.updateMatrix();
         this.flyShadowMesh.setMatrixAt(flyCount++, this.dummy.matrix);
       }
+    }
+    for (const part of [this.legs,this.arms,this.wings,this.helms]) {
+      if (part.count) part.instanceMatrix.needsUpdate = true;
     }
     this.enemyMesh.count = eCount;
     this.enemyMesh.instanceMatrix.needsUpdate = true;
@@ -413,7 +425,15 @@ export class InstancedEntities {
     if (this.shardMesh.instanceColor) this.shardMesh.instanceColor.needsUpdate = true;
   }
 
+  private limb(mesh: THREE.InstancedMesh, x:number,y:number,z:number, rx:number,ry:number,rz:number) {
+    this.joint.position.set(x,y,z);
+    this.joint.rotation.set(rx,ry,rz);
+    this.joint.updateMatrix();
+    mesh.setMatrixAt(mesh.count++,this.transform.multiplyMatrices(this.dummy.matrix,this.joint.matrix));
+  }
+
   dispose(): void {
+    for (const item of this.group.children) if (item instanceof THREE.InstancedMesh) item.dispose();
     for (const g of this.geometries) g.dispose();
     for (const m of this.localMaterials) m.dispose();
   }

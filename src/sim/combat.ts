@@ -1,3 +1,4 @@
+import { concealed, controlled, fractionRate, warded } from './invasion';
 import { bossSkill, haste, overflow, invest, offerBlessings, recordDamage } from './progression';
 import { AIR_SEG, CELLS, ECO, N, WAY, fmtNum, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS } from '../data/elements';
@@ -118,6 +119,11 @@ export function execMult(e: EnemyUnit, scale: number): number {
 export function spawnEnemy(S: GameState, spec: SpawnSpec): void {
   S.enemies.push({
     id: S.nextId++,
+    trait: spec.trait,
+    age: 0, resolve: 0, unstoppable: 0, reflectCd: 0,
+    titan: spec.isBoss && S.endless && S.wave % 25 === 0,
+    invulnerable: 0, lastStand: false,
+    budget: spec.hp * (spec.isBoss ? 0.018 : 0.07),
     kind: spec.kind,
     name: spec.name,
     x: WAY[0].x + 0.5,
@@ -164,7 +170,10 @@ export function spawnEnemy(S: GameState, spec: SpawnSpec): void {
 }
 
 export function addSlow(e: EnemyUnit, v: number, d: number): void {
-  const eff = e.isBoss ? v * 0.5 : v;
+  if (e.unstoppable > 0) return;
+  if (e.slowT <= 0) controlled(e);
+  if (e.unstoppable > 0) return;
+  const eff = (e.isBoss ? v * 0.5 : v) * (1 - e.resolve * 0.6);
   if (eff >= e.slow || e.slowT <= 0) {
     e.slow = eff;
     e.slowT = Math.max(e.slowT, d);
@@ -172,8 +181,10 @@ export function addSlow(e: EnemyUnit, v: number, d: number): void {
 }
 
 export function addStun(e: EnemyUnit, d: number): void {
-  if (e.dead || e.stunImmT > 0) return;
-  const eff = e.isBoss ? d * 0.25 : d;
+  if (e.dead || e.unstoppable > 0 || e.stunImmT > 0) return;
+  controlled(e);
+  if (e.unstoppable > 0) return;
+  const eff = (e.isBoss ? d * 0.25 : d) * (1 - e.resolve * 0.6);
   if (eff > e.stunT) {
     e.stunT = eff;
     e.stunImmT = eff + (e.isBoss ? 3.2 : 1.35);
@@ -247,7 +258,9 @@ export function addMirror(
 }
 
 export function addKnockback(e: EnemyUnit, distAmt: number): void {
-  if (e.dead || e.kbCd > 0) return;
+  if (e.dead || e.unstoppable > 0 || e.kbCd > 0) return;
+  controlled(e);
+  if (e.unstoppable > 0) return;
   e.kbCd = 1.65;
   e.dist = Math.max(0, e.dist - (e.isBoss ? distAmt * 0.25 : distAmt));
 }
@@ -281,7 +294,9 @@ export function rewindEnemy(
   tag = '↺ 回溯',
   col = '#7efce8',
 ): void {
-  if (e.dead || e.rewindCd > 0) return;
+  if (e.dead || e.unstoppable > 0 || e.rewindCd > 0) return;
+  controlled(e);
+  if (e.unstoppable > 0) return;
   e.rewindCd = 4.5;
   e.dist = Math.max(0, e.dist - (e.isBoss ? distAmt * 0.3 : distAmt));
   if (S.floats.length < 48) {
@@ -386,6 +401,7 @@ export function applyDamage(
   raw: number,
   tower: GemCell | null,
   opts: {
+    fractional?: boolean;
     pure?: boolean;
     isCrit?: boolean;
     silent?: boolean;
@@ -394,27 +410,50 @@ export function applyDamage(
     execBoss?: number;
   } = {},
 ): number {
-  if (!e || e.dead) return 0;
+  if (!e || e.dead || e.invulnerable > 0 || (opts.pure && warded(e))) return 0;
   let d = raw;
   if (!opts.pure) d *= armorFactor(e.armor - (e.shredT > 0 ? e.shred : 0));
   if (e.ampT > 0) d *= 1 + e.amp;
   d = Math.max(1, d);
   if (e.isBoss) d *= 1 + S.run.ranks.hunter * 0.25;
+  if (opts.fractional || opts.noMirror) {
+    d = Math.min(d, e.budget);
+    if (d <= 0) return 0;
+    e.budget -= d;
+  }
+  if (tower && e.trait === 'thorns' && e.reflectCd <= 0) {
+    e.reflectCd = 3;
+    tower.cd = Math.max(tower.cd, 0.45);
+    spawnRing(S, e.x, e.y, '#ff9757', 0.95, 0.28);
+  }
   const absorbed = Math.min(e.shield || 0, d);
   if (absorbed) {
     e.shield = (e.shield || 0) - absorbed;
     d -= absorbed;
     if (!e.shield) spawnRing(S, e.x, e.y, '#70e7ff', 1.65, 0.45);
   }
+  // Preserve both Titan transitions even against a single massive critical hit.
+  if (e.titan && !e.lastStand) {
+    const floor = e.maxHp * (e.enraged ? 0.22 : 0.5);
+    d = Math.min(d, Math.max(0, e.hp - floor));
+  }
   const dealt = absorbed + Math.min(e.hp, d);
   e.hp -= d;
   if (e.isBoss && !e.enraged && e.hp <= e.maxHp / 2) {
     e.enraged = true;
+    if (e.titan) e.invulnerable = 1.1;
     e.speed *= 1.25;
     if (bossSkill(S.wave) === '召唤') spawnGuards(S, e);
     spawnRing(S, e.x, e.y, '#ff685a', 2.4, 0.55);
   }
-  e.hitFlash = 1;
+  if (e.titan && !e.lastStand && e.hp <= e.maxHp * 0.220001) {
+    e.lastStand = true;
+    e.invulnerable = 0.8;
+    e.speed *= 1.35;
+    spawnGuards(S, e);
+    spawnRing(S, e.x, e.y, '#ffe483', 3.1, 0.7);
+  }
+  e.hitFlash = Math.max(e.hitFlash, opts.fractional ? 0.25 : 0.62);
   S.totalDmg += dealt;
   if (tower) {
     recordDamage(S, tower, dealt);
@@ -449,7 +488,7 @@ export function applyDamage(
   }
 
   if (!e.dead && e.hp > 0 && !e.shield && opts.execPct) {
-    const th = e.isBoss ? opts.execBoss || 0.05 : opts.execPct;
+    const th = e.titan ? 0.025 : e.isBoss ? Math.min(0.06, opts.execBoss || 0.05) : opts.execPct;
     if (e.hp / e.maxHp <= th) {
       S.totalDmg += e.hp;
       if (tower) {
@@ -575,6 +614,7 @@ function acquireTargets(S: GameState, g: GemCell, range: number, maxN = 1): Enem
     let best: EnemyUnit | null = null;
     let bestMetric = g.mode === 'strong' ? -1 : 1e9;
     forEachEnemyInRadius(S, gx, gy, rad, (e, d2) => {
+      if (concealed(e) || e.invulnerable > 0) return;
       if (g.mode === 'strong') {
         if (e.hp > bestMetric) {
           bestMetric = e.hp;
@@ -594,7 +634,7 @@ function acquireTargets(S: GameState, g: GemCell, range: number, maxN = 1): Enem
   }
   const list: EnemyUnit[] = [];
   forEachEnemyInRadius(S, gx, gy, rad, e => {
-    list.push(e);
+    if (!concealed(e) && e.invulnerable <= 0) list.push(e);
   });
   if (!list.length) return [];
   if (g.mode === 'strong') list.sort((a, b) => b.hp - a.hp);
@@ -623,7 +663,7 @@ function stepDrones(S: GameState, dt: number): void {
     if (S.phase === 'COMBAT' && S.enemies.length) {
       const list: EnemyUnit[] = [];
       forEachEnemyInRadius(S, ox, oy, st.range + 0.5, e => {
-        list.push(e);
+        if (!concealed(e) && e.invulnerable <= 0) list.push(e);
       });
       if (list.length) {
         list.sort((a, b) => a.left - b.left);
@@ -762,7 +802,7 @@ export function fireTower(S: GameState, g: GemCell): boolean {
           execBoss: sp.execBoss,
         });
         if (!e.dead) {
-          applyDamage(S, e, crush, g, {
+          applyDamage(S, e, crush, g, { fractional: true,
             pure: true,
             silent: true,
             execPct: sp.execPct,
@@ -1178,7 +1218,8 @@ export function fireTower(S: GameState, g: GemCell): boolean {
         maxLife: 0.2,
       });
       const drain = Math.min(st.dmg * 3.5, p.maxHp * sp.maxHpDrain! * (p.isBoss ? 0.45 : 1));
-      applyDamage(S, p, dmg * mult + drain, g, { isCrit });
+      applyDamage(S, p, dmg * mult, g, { isCrit });
+      if (!p.dead) applyDamage(S, p, drain, g, { fractional: true, silent: true });
     } else if (sp.id === 'abyssal_judge') {
       p.eclipseStacks = Math.min(40, (p.eclipseStacks || 0) + 2);
       p.eclipseT = 5.2;
@@ -1196,7 +1237,7 @@ export function fireTower(S: GameState, g: GemCell): boolean {
           execPct: sp.execPct,
           execBoss: sp.execBoss,
         });
-        if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
+        if (!e.dead) applyDamage(S, e, crush, g, { fractional: true, pure: true, silent: true });
       });
     } else if (sp.id === 'aegis_bastion') {
       const { isCrit, dmg } = rollCrit(p);
@@ -1317,7 +1358,7 @@ export function fireTower(S: GameState, g: GemCell): boolean {
           execPct: sp.execPct,
           execBoss: sp.execBoss,
         });
-        if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
+        if (!e.dead) applyDamage(S, e, crush, g, { fractional: true, pure: true, silent: true });
       });
       if (g.shotsFired % 3 === 0) {
         S.zones.push({
@@ -1646,7 +1687,7 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
         isCrit: isCrit && e === t,
         silent: e !== t,
       });
-      if (!e.dead) applyDamage(S, e, crush, g, { pure: true, silent: true });
+      if (!e.dead) applyDamage(S, e, crush, g, { fractional: true, pure: true, silent: true });
     });
     return;
   }
@@ -1768,7 +1809,7 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
     if (t) {
       const crush = t.hp * E.crushPct![q] * (t.isBoss ? 0.45 : 1);
       applyDamage(S, t, dmg, g, { isCrit });
-      if (!t.dead) applyDamage(S, t, crush, g, { pure: true, silent: true });
+      if (!t.dead) applyDamage(S, t, crush, g, { fractional: true, pure: true, silent: true });
       if (!t.dead && Math.random() < E.stunC![q]) addStun(t, E.stunT![q]);
     }
     spawnRing(S, p.tx, p.ty, '#b599e6', 0.85, 0.24);
@@ -1961,6 +2002,15 @@ export function stepSim(S: GameState, dt: number): boolean {
       S.enemies.splice(i, 1);
       continue;
     }
+    e.age += dt;
+    e.reflectCd = Math.max(0, e.reflectCd - dt);
+    e.invulnerable = Math.max(0, e.invulnerable - dt);
+    if (e.unstoppable > 0) {
+      e.unstoppable -= dt;
+      if (e.unstoppable <= 0) e.resolve = 0;
+    } else e.resolve = Math.max(0, e.resolve - dt * 0.045);
+    const rate = fractionRate(e);
+    e.budget = Math.min(e.maxHp * rate * 0.45, e.budget + e.maxHp * rate * dt);
     if (e.hitFlash > 0) e.hitFlash = Math.max(0, e.hitFlash - dt * 6.5);
     if (e.slowT > 0) {
       e.slowT -= dt;
@@ -2023,7 +2073,7 @@ export function stepSim(S: GameState, dt: number): boolean {
       continue;
     }
 
-    if (e.stunT <= 0) e.dist += e.speed * (1 - e.slow) * dt;
+    if (e.stunT <= 0) e.dist += e.speed * (1 - e.slow) * dt * (e.trait === 'rush' && e.age % 5 < 1 ? 2.5 : 1);
     let leaked = false;
     if (e.fly) {
       if (e.dist >= AIR_SEG.len) leaked = true;
@@ -2061,6 +2111,8 @@ export function stepSim(S: GameState, dt: number): boolean {
       e.dead = true;
       S.enemies.splice(i, 1);
       const loss = e.isBoss ? Math.max(1, Math.ceil(e.leak * (e.hp / e.maxHp))) : e.leak;
+      S.report.leaked++;
+      S.report.lost += Math.min(loss, S.lives);
       S.lives = Math.max(0, S.lives - loss);
       S.shake = Math.max(S.shake, e.isBoss ? 12 : 4);
       Sound.leak();
@@ -2097,7 +2149,7 @@ export function stepSim(S: GameState, dt: number): boolean {
     if (g.cd > 0) g.cd -= dt;
     if (g.cd <= 0 && S.enemies.length > 0 && fireTower(S, g)) {
       const interval = 1 / gemStat(S, g).rate;
-      g.cd = interval >= dt ? Math.max(0, g.cd + interval) : interval;
+      g.cd = Math.max(g.cd, interval >= dt ? Math.max(0, Math.min(g.cd, 0) + interval) : interval);
     }
   }
 

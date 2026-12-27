@@ -1,3 +1,4 @@
+import { courtMap } from './temple';
 import * as THREE from 'three';
 
 export function detectSoftwareGl(renderer: THREE.WebGLRenderer): boolean {
@@ -19,94 +20,6 @@ function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingCo
   c.height = h;
   const ctx = c.getContext('2d')!;
   return [c, ctx];
-}
-
-function createObsidianTileTextures(): { map: THREE.CanvasTexture; bump: THREE.CanvasTexture } {
-  const [c, ctx] = makeCanvas(256, 256);
-  const slate = ctx.createLinearGradient(0, 0, 80, 256);
-  slate.addColorStop(0, '#334963');
-  slate.addColorStop(1, '#172438');
-  ctx.fillStyle = slate;
-  ctx.fillRect(0, 0, 256, 256);
-
-  // Subtle carved stone bevel border
-  ctx.strokeStyle = '#50637c';
-  ctx.lineWidth = 8;
-  ctx.strokeRect(4, 4, 248, 248);
-
-  // Inner antique gold hairline filigree
-  ctx.strokeStyle = 'rgba(214, 174, 96, 0.22)';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(14, 14, 228, 228);
-
-  // Micro stone grain
-  for (let i = 0; i < 900; i++) {
-    const x = (i * 73) % 256;
-    const y = (i * 137) % 256;
-    const v = 22 + ((i * 29) % 24);
-    ctx.fillStyle = `rgba(${v + 8}, ${v + 12}, ${v + 24}, 0.28)`;
-    ctx.fillRect(x, y, 2, 2);
-  }
-
-  const map = new THREE.CanvasTexture(c);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.anisotropy = 4;
-
-  const [bc, bctx] = makeCanvas(128, 128);
-  bctx.fillStyle = '#808080';
-  bctx.fillRect(0, 0, 128, 128);
-  bctx.strokeStyle = '#202020';
-  bctx.lineWidth = 6;
-  bctx.strokeRect(3, 3, 122, 122);
-  bctx.strokeStyle = '#b8b8b8';
-  bctx.lineWidth = 2;
-  bctx.strokeRect(9, 9, 110, 110);
-  const bump = new THREE.CanvasTexture(bc);
-  return { map, bump };
-}
-
-function createBasaltWallTextures(): { map: THREE.CanvasTexture; bump: THREE.CanvasTexture } {
-  const [c, ctx] = makeCanvas(256, 256);
-  const g = ctx.createLinearGradient(0, 0, 256, 256);
-  g.addColorStop(0, '#3a4258');
-  g.addColorStop(0.5, '#2b3246');
-  g.addColorStop(1, '#212738');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 256, 256);
-
-  // Carved bevel & corner rune brackets
-  ctx.strokeStyle = '#535f7d';
-  ctx.lineWidth = 10;
-  ctx.strokeRect(5, 5, 246, 246);
-  ctx.strokeStyle = 'rgba(230, 192, 115, 0.28)';
-  ctx.lineWidth = 3;
-  ctx.strokeRect(20, 20, 216, 216);
-
-  // Subtle diagonal chisel lines
-  ctx.strokeStyle = 'rgba(12, 16, 26, 0.35)';
-  ctx.lineWidth = 2;
-  for (let i = 0; i < 6; i++) {
-    ctx.beginPath();
-    ctx.moveTo(24 + i * 38, 24);
-    ctx.lineTo(24 + i * 38 - 14, 232);
-    ctx.stroke();
-  }
-
-  const map = new THREE.CanvasTexture(c);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.anisotropy = 4;
-
-  const [bc, bctx] = makeCanvas(128, 128);
-  bctx.fillStyle = '#909090';
-  bctx.fillRect(0, 0, 128, 128);
-  bctx.strokeStyle = '#252525';
-  bctx.lineWidth = 8;
-  bctx.strokeRect(4, 4, 120, 120);
-  bctx.strokeStyle = '#d4d4d4';
-  bctx.lineWidth = 3;
-  bctx.strokeRect(14, 14, 100, 100);
-  const bump = new THREE.CanvasTexture(bc);
-  return { map, bump };
 }
 
 export function createPortalGlyphTexture(glyph: string, hexColor: string): THREE.CanvasTexture {
@@ -179,31 +92,14 @@ export class MaterialPool {
 
   constructor(isSoftwareGl: boolean) {
     this.isSoftwareGl = isSoftwareGl;
-    const obs = createObsidianTileTextures();
-    const bas = createBasaltWallTextures();
-    this.textures.push(obs.map, obs.bump, bas.map, bas.bump);
-
-    this.obsidianFloor = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: obs.map,
-        bumpMap: obs.bump,
-        bumpScale: 0.04,
-        roughness: 0.52,
-        metalness: 0.25,
-      }),
-    );
-
-    this.basaltWall = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: bas.map,
-        bumpMap: bas.bump,
-        bumpScale: 0.06,
-        roughness: 0.62,
-        metalness: 0.22,
-      }),
-    );
+    const map = courtMap();
+    this.textures.push(map);
+    this.obsidianFloor = this.track(new THREE.MeshStandardMaterial({
+      map, roughness: 0.79, metalness: 0.12,
+    }));
+    this.basaltWall = this.track(new THREE.MeshStandardMaterial({
+      vertexColors: true, roughness: 0.63, metalness: 0.26,
+    }));
 
     this.basaltCliff = this.track(
       new THREE.MeshStandardMaterial({
@@ -323,6 +219,17 @@ export class MaterialPool {
     return m;
   }
 
+  private refraction = true;
+
+  setRefraction(enabled: boolean) {
+    if (this.isSoftwareGl || enabled === this.refraction) return;
+    this.refraction = enabled;
+    for (const [key, mat] of this.crystalCache) {
+      mat.transmission = enabled ? (key.endsWith('_cand') ? .32 : .56) : 0;
+      mat.needsUpdate = true;
+    }
+  }
+
   getCrystalMaterial(
     key: string,
     hex: string,
@@ -350,7 +257,7 @@ export class MaterialPool {
       flatShading: true,
       transparent: true,
       opacity: this.isSoftwareGl ? (isCandidate ? 0.78 : 0.9) : isCandidate ? 0.8 : 0.96,
-      transmission: this.isSoftwareGl ? 0 : isCandidate ? 0.32 : 0.56,
+      transmission: this.isSoftwareGl || !this.refraction ? 0 : isCandidate ? 0.32 : 0.56,
       thickness: this.isSoftwareGl ? 0 : 1.15,
       attenuationColor: hiCol,
       attenuationDistance: 1.4,
@@ -389,7 +296,7 @@ export class MaterialPool {
         uniforms: {
           uTime: { value: 0 },
           uColA: { value: new THREE.Color('#3de8ff') },
-          uColB: { value: new THREE.Color('#ffe08c') },
+          uColB: { value: new THREE.Color('#a0ffef') },
         },
         vertexShader: /* glsl */ `
           varying vec2 vUv;
@@ -426,7 +333,7 @@ export class MaterialPool {
             float edge = smoothstep(0.0, 0.18, vUv.x) * smoothstep(1.0, 0.82, vUv.x);
             float vFade = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.9, vUv.y);
             vec3 col = mix(uColA, uColB, smoothstep(0.45, 0.9, streak));
-            float alpha = (0.28 + streak * 0.68) * edge * vFade;
+            float alpha = (0.16 + streak * 0.52) * edge * vFade;
             gl_FragColor = vec4(col * 1.25, alpha);
           }
         `,
@@ -476,7 +383,8 @@ export class MaterialPool {
             float radial = 1.0 - smoothstep(0.18, 1.0, dist);
             float n1 = noise(vUv * 5.0 + vec2(uTime * 0.04, -uTime * 0.025));
             float n2 = noise(vUv * 10.0 - vec2(uTime * 0.03, uTime * 0.035));
-            float f = n1 * 0.65 + n2 * 0.35;
+            float ridge = noise(vUv*32.+vec2(uTime*.03,0.));
+            float f = smoothstep(.18,.89,n1*.5+n2*.3+ridge*.2);
             vec3 col = mix(uTint, uAccent, smoothstep(0.55, 0.92, f) * 0.45);
             gl_FragColor = vec4(col, radial * (0.18 + f * 0.72));
             #include <tonemapping_fragment>

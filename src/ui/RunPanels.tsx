@@ -103,6 +103,7 @@ export function RunIntel({ S, sync }: Props) {
       </div>
       <div className="run-card">
         <b>{S.report.wave ? 'W' + S.report.wave : '本波'} · 晶塔输出</b>
+        {S.report.wave > 0 && <div className="mt-1 text-[#ffce87]">漏怪 {S.report.leaked} · 损失 {S.report.lost} 命（回血前）</div>}
         <p>近 3 秒 DPS · 本波塔伤占比，含护盾，不含主动法术</p>
         {!rows.length && <p>晶塔命中敌人后显示数据</p>}
         <div className="max-h-56 overflow-y-auto mt-1">

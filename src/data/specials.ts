@@ -230,7 +230,7 @@ export const SPECIALS: Record<string, SpecialDef> = {
     rgb: [250, 122, 42], rgb2: [255, 224, 118], hex: '#fa7a2a', hi: '#fff0c2', dark: '#6e2305', ringCol: '#ffc266',
     need: [{ kind: 'elem', elem: 'amber', minQ: 2 }, { kind: 'elem', elem: 'ruby', minQ: 1 }, { kind: 'elem', elem: 'onyx', minQ: 0 }],
     dmg: 195, rate: 1.1, range: 5.2, splashR: 2.0, execScale: 2.8, execPct: 0.1, execBoss: 0.035, midasMult: 0.4, critC: 0.24, critX: 2.5,
-    brief: '最高 +280% 残血斩杀 + 10% 血线处决 + 40% 赏金', desc: '熔焰琥珀戟按敌人已损生命最高增伤 +280%，直接处决 10% 血以下敌人（Boss 3.5%）。[可升华：赤阳熔金殿]',
+    brief: '最高 +280% 残血斩杀 + 10% 血线处决 + 40% 赏金', desc: '熔焰琥珀戟按敌人已损生命最高增伤 +280%，直接处决 10% 血以下敌人（Boss 3.5%、泰坦 2.5%）。[可升华：赤阳熔金殿]',
   },
   molten_amber_vault: {
     id: 'molten_amber_vault', tier: 'legendary', cat: 'econ', roleTag: '熔金暴富', name: '流金琥珀炉', cut: 'leg_amber_vault',
@@ -253,7 +253,7 @@ export const SPECIALS: Record<string, SpecialDef> = {
     rgb: [176, 134, 248], rgb2: [122, 230, 255], hex: '#b086f8', hi: '#f4ebff', dark: '#361a66', ringCol: '#9ee8ff',
     need: [{ kind: 'spec', specId: 'glacial_monolith' }, { kind: 'spec', specId: 'plague_crown' }, { kind: 'anyFlawless' }],
     dmg: 350, rate: 1.4, range: 5.2, aura: true, slow: 0.62, amp: 0.42, poisonDps: 320, execPct: 0.12, execBoss: 0.05, deathBurst: 520,
-    brief: '【神话】绝零瘟疫：62% 冻滞 + 42% 易伤 + 12% 斩杀', desc: '5.2 格绝零灾厄：强减速、全伤易伤 42%、真伤剧毒与 12% 冰碎斩杀（Boss 5%）。[可升华：终焉奇点]',
+    brief: '【神话】绝零瘟疫：62% 冻滞 + 42% 易伤 + 12% 斩杀', desc: '5.2 格绝零灾厄：强减速、全伤易伤 42%、真伤剧毒与 12% 冰碎斩杀（Boss 5%、泰坦 2.5%）。[可升华：终焉奇点]',
   },
   solar_cataclysm: {
     id: 'solar_cataclysm', tier: 'mythic', cat: 'burst', roleTag: '烈日焦域', name: '太阳神陨', cut: 'myth_solar',
@@ -314,7 +314,7 @@ export const SPECIALS: Record<string, SpecialDef> = {
     need: [{ kind: 'spec', specId: 'amber_guillotine' }, { kind: 'spec', specId: 'molten_amber_vault' }, { kind: 'anyFlawless' }],
     dmg: 520, rate: 1.35, range: 6.2, splashR: 2.9, execScale: 4.2, execPct: 0.15, execBoss: 0.06,
     midasMult: 1.25, bossCoin: 18, shred: 24, slow: 0.45, burnDps: 280, critC: 0.34, critX: 3.0, waveGold: 55,
-    brief: '【神话】+420% 残血斩杀 + 15% 处决 + 125% 熔金赏金', desc: '投射熔金神戟大范围斩杀，15% 血直接处决（Boss 6%），125% 赏金加成与高额破甲灼烧。[可升华：日月同辉]',
+    brief: '【神话】+420% 残血斩杀 + 15% 处决 + 125% 熔金赏金', desc: '投射熔金神戟大范围斩杀，15% 血直接处决（Boss 6%、泰坦 2.5%），125% 赏金加成与高额破甲灼烧。[可升华：日月同辉]',
   },
 
   // === TIER 3: ETERNAL (5) ===
@@ -330,7 +330,7 @@ export const SPECIALS: Record<string, SpecialDef> = {
     rgb: [194, 118, 255], rgb2: [94, 240, 236], hex: '#c276ff', hi: '#ffffff', dark: '#1e0b36', ringCol: '#8cf7f0',
     need: [{ kind: 'spec', specId: 'permafrost_calamity' }, { kind: 'spec', specId: 'chrono_weaver' }, { kind: 'elem', elem: 'amethyst', minQ: 3 }],
     dmg: 980, rate: 1.6, range: 6.5, aura: true, slow: 0.72, amp: 0.58, poisonDps: 780, execPct: 0.18, execBoss: 0.08, deathBurst: 1200, rewindDist: 2.0, bhEvery: 3,
-    brief: '【永恒】6.5 格熵灭领域：72% 冻滞 + 58% 易伤 + 黑洞斩杀', desc: '永恒控场真伤神塔：剧毒、时空回溯、18% 血线湮灭（Boss 8%）与周期深渊黑洞。[任意4永恒→不朽]',
+    brief: '【永恒】6.5 格熵灭领域：72% 冻滞 + 58% 易伤 + 黑洞斩杀', desc: '永恒控场真伤神塔：剧毒、时空回溯、18% 血线湮灭（Boss 6%、泰坦 2.5%）与周期深渊黑洞。[任意4永恒→不朽]',
   },
   emperor_aurelia: {
     id: 'emperor_aurelia', tier: 'eternal', cat: 'econ', roleTag: '永恒星舰', name: '天帝星穹·万界圣辉', cut: 'trans_emperor',
@@ -376,7 +376,7 @@ export const SPECIALS: Record<string, SpecialDef> = {
     eclipseStep: 0.45, lunarCrit: 0.45, midasMult: 2.2, bossCoin: 80,
     critC: 0.75, critX: 7.5, waveHeal: 5, waveGold: 260, cataclysmEvery: 3,
     brief: '【不朽 · 任意4永恒融合】18格全图主宰 · 16神舰 · 16格帝皇光环 · 25%斩杀 · 全图鸿蒙湮灭！',
-    desc: '凌驾万界的四阶不朽真神：完整累加继承4座永恒全部星级/MVP/贪婪！自带16格逆天全图光环(+150%速/+120%伤/+40%暴/+150%暴伤)、16架鸿蒙神舰、12连锁超新星棱柱、碎魂+80%镜爆+残血斩杀，每3击触发全图鸿蒙湮灭(25%斩杀/Boss 12%、回溯放逐、深渊奇点+猩红灾雷)，每波+5命+260金！',
+    desc: '凌驾万界的四阶不朽真神：完整累加继承4座永恒全部星级/MVP/贪婪！自带16格逆天全图光环(+150%速/+120%伤/+40%暴/+150%暴伤)、16架鸿蒙神舰、12连锁超新星棱柱、碎魂+80%镜爆+残血斩杀，每3击触发全图鸿蒙湮灭(25%斩杀/Boss 6%、泰坦 2.5%、回溯放逐、深渊奇点+猩红灾雷)，每波+5命+260金！',
   },
 };
 

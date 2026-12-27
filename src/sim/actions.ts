@@ -1,3 +1,4 @@
+import { invasion } from './invasion';
 import { freshRun, freshReport, ruleFor } from './progression';
 import { CELLS, ECO, QUAL, WAY_SET, coordLabel, fmtNum, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS, ELEM_KEYS, type ElementId } from '../data/elements';
@@ -96,6 +97,7 @@ function cloneBoard(cells: BoardCell[]): BoardCell[] {
 
 export function initGame(S: GameState, diffIdx = S.diff): void {
   S.run = freshRun();
+  S.run.seed = Math.floor(S.rnd() * 0x100000000);
   S.report = freshReport();
   const prevBp = S.activeBpId;
   const prevCoach = S.coachOn;
@@ -998,7 +1000,10 @@ export function castOrbitalStrike(S: GameState): boolean {
     spawnPillar(S, e.x, e.y, '#8ce8ff', e.isBoss ? 2.2 : 1.0, 0.65);
     spawnRing(S, e.x, e.y, '#c4f5ff', 2.4, 0.5);
     addSlow(e, 0.55, 4.0);
-    applyDamage(S, e, strikeDmg + e.maxHp * (e.isBoss ? 0.06 : 0.16), null, {
+    applyDamage(S, e, e.maxHp * (e.isBoss ? 0.06 : 0.16), null, {
+      pure: true, fractional: true, silent: true,
+    });
+    applyDamage(S, e, strikeDmg, null, {
       pure: true,
       silent: true,
     });
@@ -1017,17 +1022,20 @@ export function startWave(S: GameState): boolean {
   const riskM = ECO.risks[S.risk].hpMult;
   const goldM = ECO.risks[S.risk].goldMult * rule.gold * (1 + S.run.ranks.harvest * 0.15);
 
+  const trait = invasion(S);
   const q: SpawnSpec[] = [];
   for (let i = 0; i < w.count; i++) {
+    const elite = trait && i % (S.endless ? 5 : 8) === 2;
     q.push({
+      trait: elite ? trait : undefined,
       t: i * w.gap,
       kind: w.kind,
       name: w.name,
-      hp: Math.round(w.hp * diffM * riskM),
+      hp: Math.round(w.hp * diffM * riskM * (elite ? 1.45 : 1)),
       armor: w.armor + rule.armor,
       speed: w.speed * rule.speed,
       bounty: Math.max(1, Math.round(w.bounty * goldM)),
-      leak: 1,
+      leak: elite ? 2 : 1,
       fly: !!w.fly,
       isBoss: false,
       regen: w.kind === 'regen' || !!w.dualRegen,
@@ -1042,7 +1050,8 @@ export function startWave(S: GameState): boolean {
         name: w.boss.name,
         hp: Math.round(w.boss.hp * diffM * riskM),
         armor: w.boss.armor + rule.armor,
-        speed: w.boss.speed * rule.speed,
+        // Long late-game mazes should delay a siege, not trivialise it.
+        speed: w.boss.speed * rule.speed + (S.endless ? Math.min(10, (S.route?.steps ?? 74) / 65) : 0),
         bounty: Math.max(10, Math.round(w.boss.bounty * goldM)),
         leak: w.boss.leak,
         fly: false,

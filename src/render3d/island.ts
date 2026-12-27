@@ -1,15 +1,7 @@
+import { citadel } from './temple';
 import * as THREE from 'three';
 import { WAY, gridToWorldX, gridToWorldZ } from '../data/constants';
 import { createPortalGlyphTexture, type MaterialPool } from './materials';
-
-interface FloatingBoulder {
-  mesh: THREE.Object3D;
-  baseY: number;
-  amp: number;
-  speed: number;
-  phase: number;
-  rotSpeed: number;
-}
 
 interface WaterfallMist {
   mesh: THREE.Mesh;
@@ -22,7 +14,7 @@ interface WaterfallMist {
 export type SkyThemeId = 'normal' | 'fly' | 'boss' | 'frost' | 'void';
 
 const CLOUD_TINTS: Record<SkyThemeId, THREE.Color> = {
-  normal: new THREE.Color('#27335e'),
+  normal: new THREE.Color('#275970'),
   fly: new THREE.Color('#193a52'),
   boss: new THREE.Color('#471828'),
   frost: new THREE.Color('#19364f'),
@@ -30,7 +22,7 @@ const CLOUD_TINTS: Record<SkyThemeId, THREE.Color> = {
 };
 
 const CLOUD_ACCENTS: Record<SkyThemeId, THREE.Color> = {
-  normal: new THREE.Color('#9c7848'),
+  normal: new THREE.Color('#78d3c8'),
   fly: new THREE.Color('#66d4f0'),
   boss: new THREE.Color('#d4425c'),
   frost: new THREE.Color('#8ee6ff'),
@@ -46,7 +38,7 @@ export class FloatingIsland {
   private localTextures: THREE.Texture[] = [];
   private localMaterials: THREE.Material[] = [];
 
-  private boulders: FloatingBoulder[] = [];
+
   private brazierFlames: THREE.Mesh[] = [];
   private portalRings: THREE.Mesh[] = [];
   private waterfallMats: THREE.ShaderMaterial[] = [];
@@ -60,13 +52,14 @@ export class FloatingIsland {
 
   constructor(private mats: MaterialPool) {
     this.bridgeFlowMat = mats.createRuneBridgeFlowShader();
+    this.group.add(new THREE.Mesh(this.trackGeo(citadel()), mats.basaltWall));
     this.buildMainAltarFrame();
     this.buildCliffUnderbelly();
     this.buildCornerBraziers();
     this.buildWaypointPortals();
     this.buildWaterfalls();
     this.buildMiningSubIsland();
-    this.buildCompanionBoulders();
+
     this.buildAbyssClouds();
     this.stardust = this.buildStardust();
   }
@@ -420,57 +413,6 @@ export class FloatingIsland {
     this.group.add(bridge);
   }
 
-  private buildCompanionBoulders(): void {
-    const rockGeo = this.trackGeo(new THREE.DodecahedronGeometry(1.0, 0));
-    const miniGemGeo = this.trackGeo(new THREE.OctahedronGeometry(0.35, 0));
-    const miniGemMat = this.mats.getCoreMaterial('boulder_gem', '#7ef2ff', 1.4);
-
-    // 14 floating companion rocks encircling the main altar
-    const placements: [number, number, number, number, boolean][] = [
-      [15.8, -1.2, -9.2, 1.65, true],
-      [17.4, 1.4, -2.5, 1.25, false],
-      [16.2, -2.8, 9.8, 1.9, true],
-      [10.8, -3.5, 15.6, 1.5, false],
-      [2.2, -2.0, 16.8, 1.2, true],
-      [-6.8, -3.2, 15.9, 1.75, false],
-      [-15.4, -1.8, 11.4, 1.4, true],
-      [-15.8, 0.8, -11.6, 1.55, false],
-      [-7.4, -2.4, -16.2, 1.85, true],
-      [1.8, -1.6, -16.8, 1.3, false],
-      [10.2, -2.9, -15.4, 1.6, true],
-      [20.2, -4.8, 3.8, 2.1, false],
-      [-21.4, -3.6, -4.5, 1.8, true],
-      [14.5, 2.2, 12.6, 0.95, true],
-    ];
-
-    placements.forEach(([x, y, z, s, hasCrystal], idx) => {
-      const container = new THREE.Group();
-      container.position.set(x, y, z);
-
-      const rock = new THREE.Mesh(rockGeo, this.mats.basaltCliff);
-      rock.scale.set(s * 1.15, s * 0.8, s);
-      rock.rotation.set(idx * 0.7, idx * 1.2, idx * 0.4);
-      container.add(rock);
-
-      if (hasCrystal) {
-        const gem = new THREE.Mesh(miniGemGeo, miniGemMat);
-        gem.scale.set(s * 0.45, s * 1.0, s * 0.45);
-        gem.position.set(0, s * 0.85, 0);
-        container.add(gem);
-      }
-
-      this.group.add(container);
-      this.boulders.push({
-        mesh: container,
-        baseY: y,
-        amp: 0.28 + (idx % 4) * 0.11,
-        speed: 0.65 + (idx % 3) * 0.22,
-        phase: idx * 0.9,
-        rotSpeed: 0.08 + (idx % 3) * 0.04,
-      });
-    });
-  }
-
   private buildAbyssClouds(): void {
     const planeGeo = this.trackGeo(new THREE.PlaneGeometry(115, 115));
     const m1 = this.mats.createAbyssCloudShader();
@@ -551,12 +493,6 @@ export class FloatingIsland {
       this.bridgeFlowMat.uniforms.uCol.value.set(
         oreTier === 2 ? '#d69cff' : oreTier === 1 ? '#5aefff' : '#f2ca68',
       );
-    }
-
-    // 2. Animate companion boulders
-    for (const b of this.boulders) {
-      b.mesh.position.y = b.baseY + Math.sin(time * b.speed + b.phase) * b.amp;
-      b.mesh.rotation.y += b.rotSpeed * dt;
     }
 
     // 3. Animate corner brazier flames

@@ -1,7 +1,9 @@
+import { invasion, traits } from './sim/invasion';
 import { AutoMine, BlessingDraft, Evolution, RunIntel } from './ui/RunPanels';
 import { bossSkill, ruleFor } from './sim/progression';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Gem, Coins, ScrollText,
   Activity,
   Camera,
   ChevronDown,
@@ -400,6 +402,7 @@ export default function App() {
 
   // Derived HUD data (cheap per-sync calculations)
   const rule = ruleFor(S);
+  const elite = invasion(S);
   const waveSpec = getWaveSpec(S.wave);
   const selG = selectedGem(S);
   const selCellObj = S.selectedCell >= 0 ? S.cells[S.selectedCell] : null;
@@ -459,7 +462,7 @@ export default function App() {
               <div className="text-[13px] font-extrabold tracking-wide text-[#fff0be]">
                 棱镜霸权 3D
               </div>
-              <div className="text-[10px] text-[#9aa7c4]">奇幻浮空祭坛</div>
+              <div className="text-[10px] text-[#9aa7c4]">星辉圣城</div>
             </div>
           </div>
 
@@ -700,6 +703,14 @@ export default function App() {
               </div>
             )}
 
+            {started && elite && !showPerf && !activeBoss && (
+              <button className="elite-seal" title={traits[elite][1]} onClick={() => {
+                S.activeTab = 'intel';
+                sync();
+              }}>
+                <Shield size={14} /> {traits[elite][0]}精英
+              </button>
+            )}
             {/* Floating Toast */}
             {started && S.toast && visibleToastId === S.toast.id && (
               <div className={`toast-banner ${S.toast.kind}`}>{S.toast.msg}</div>
@@ -709,7 +720,8 @@ export default function App() {
             {started && activeBoss && (
               <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 w-[min(420px,68%)] bg-[#140b15]/95 border border-[#ff5475] rounded-lg px-3 py-2 shadow-xl">
                 <div className="flex items-center justify-between text-xs font-bold mb-1">
-                  <span className="text-[#ff94a8]">☠ {activeBoss.name} · {activeBoss.enraged ? '狂暴' : bossSkill(S.wave)}</span>
+                  <span className="text-[#ff94a8]">☠ {activeBoss.name} · {activeBoss.invulnerable > 0 ? '无敌 ' + activeBoss.invulnerable.toFixed(1) + 's'
+                    : activeBoss.lastStand ? '决死' : activeBoss.enraged ? '狂暴' : bossSkill(S.wave)}</span>
                   <span className="tabular text-[#ffe0e6]">
                     {fmtNum(activeBoss.hp)} / {fmtNum(activeBoss.maxHp)}
                   </span>
@@ -755,7 +767,10 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2 px-3 py-2 bg-[#131b32] border-b border-[rgba(232,192,108,0.25)]">
                   <div className="flex items-center gap-1.5 text-xs font-extrabold text-[#ffe9a8]">
                     <Compass className="w-3.5 h-3.5 text-[#6be8ff]" />
-                    <span>战术蓝图 · 8阵</span>
+                    <button className="cursor-pointer" onClick={() => {
+                      S.coachCollapsed = !S.coachCollapsed;
+                      sync();
+                    }}>战术蓝图 · {S.coachCollapsed ? (BP_LIST.find(bp => bp.id === S.activeBpId)?.name ?? '8阵') : '8阵'}</button>
                   </div>
                   <div className="flex items-center gap-1">
                     <button
@@ -1377,7 +1392,7 @@ export default function App() {
                 sync();
               }}
             >
-              💎 合成树 {readyRecipeCount > 0 ? `(${readyRecipeCount})` : ''}
+              <Gem size={15} /> 合成树 {readyRecipeCount > 0 ? `(${readyRecipeCount})` : ''}
             </button>
             <button
               type="button"
@@ -1387,7 +1402,7 @@ export default function App() {
                 sync();
               }}
             >
-              💰 灵金商店
+              <Coins size={15} /> 灵金商店
             </button>
             <button
               type="button"
@@ -1397,7 +1412,7 @@ export default function App() {
                 sync();
               }}
             >
-              🌊 波次战报
+              <ScrollText size={15} /> 波次战报
             </button>
           </nav>
 
@@ -1448,7 +1463,7 @@ export default function App() {
                   return (
                     <div
                       key={id}
-                      className="rounded-lg p-2 bg-[#141c33] border transition"
+                      className="recipe-panel rounded-lg p-2 border transition"
                       style={{
                         borderColor: ready ? tierCol : 'rgba(154,174,214,0.16)',
                         boxShadow: ready ? `0 0 12px ${tierCol}33` : undefined,
@@ -1462,7 +1477,9 @@ export default function App() {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
-                          <GemSvgIcon specId={id} size={24} />
+                          <div className="recipe-stone" style={{ color: tierCol }}>
+                            <GemSvgIcon specId={id} size={30} />
+                          </div>
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
                               <span
@@ -1477,7 +1494,7 @@ export default function App() {
                                 </span>
                               )}
                             </div>
-                            <div className="text-[10px] text-[#8d9cb8] truncate">{sp.desc}</div>
+                            <div className="text-[11px] text-[#a6b9be] truncate" title={sp.desc}>{sp.brief || sp.desc}</div>
                           </div>
                         </div>
 
@@ -1761,10 +1778,14 @@ export default function App() {
                     <div>血量: {fmtNum(waveSpec.hp * ECO.diff[S.diff].hpMult * ECO.risks[S.risk].hpMult)}</div>
                     <div>护甲: {waveSpec.armor + rule.armor}</div>
                   </div>
+                  {elite && <div className="text-[11px] text-[#ffce87] mb-1">
+                    {traits[elite][0]}精英 · {traits[elite][1]} · 生命 ×1.45，漏过扣 2 命
+                  </div>}
                   {waveSpec.boss && (
                     <div className="text-[11px] text-[#ff99a8] font-bold">
                       ☠ 首领：{waveSpec.boss.name}（HP {fmtNum(waveSpec.boss.hp * ECO.diff[S.diff].hpMult * ECO.risks[S.risk].hpMult)}，甲{' '}
                       {waveSpec.boss.armor + rule.armor}）
+                      <div>连续受控后免控 5 秒 · {S.endless && S.wave % 25 === 0 ? '泰坦 2.5% 斩杀上限，半血与 22% 血量短暂无敌' : '首领斩杀上限 6%'}</div>
                       <div>10% 护盾 · 半血移速 +25% · {bossSkill(S.wave) === '召唤' ? '半血召唤双卫' : '阵亡分裂为双卫'}</div>
                     </div>
                   )}
@@ -1871,7 +1892,7 @@ export default function App() {
             <PrismCrestLogo size={78} />
             <h1 className="title-heading">棱镜霸权 3D</h1>
             <div className="text-sm font-bold tracking-[0.28em] text-[#b8f0ff] uppercase">
-              奇幻浮空祭坛 · 典藏版
+              星辉圣城 · 无尽围攻
             </div>
           </div>
 

@@ -1,3 +1,4 @@
+import { traits } from '../sim/invasion';
 import * as THREE from 'three';
 import { AIR_SEG, gridToWorldX, gridToWorldZ, gxOf, gyOf } from '../data/constants';
 import type { GameState } from '../sim/state';
@@ -20,8 +21,8 @@ export class VfxRenderer {
   private geometries: THREE.BufferGeometry[] = [];
   private materials: THREE.Material[] = [];
 
-  private routeLine: THREE.Line | null = null;
-  private routeMat: THREE.LineBasicMaterial;
+  private routeLine: THREE.Mesh | null = null;
+  private routeMat: THREE.ShaderMaterial;
   private routePulseMesh: THREE.Mesh | null = null;
   private routePulseMat: THREE.MeshBasicMaterial;
   private lastRoute: GameState['route'] = null;
@@ -57,13 +58,27 @@ export class VfxRenderer {
   private projVec = new THREE.Vector3();
 
   constructor(private mats: MaterialPool) {
-    this.routeMat = this.trackMat(
-      new THREE.LineBasicMaterial({
-        color: 0xf6d478,
-        transparent: true,
-        opacity: 0.78,
-      }),
-    );
+    this.routeMat = this.trackMat(new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true,
+      blending: THREE.AdditiveBlending,
+      uniforms: { clock: {value:0}, tint: {value:COL_ROUTE_NORMAL.clone()}, gain: {value:1} },
+      vertexShader: `
+        varying vec2 path;
+        void main(){ path=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }
+      `,
+      fragmentShader: `
+        uniform float clock, gain;
+        uniform vec3 tint;
+        varying vec2 path;
+        void main(){
+          float d=abs(path.y);
+          float spark=pow(max(0.,cos(path.x*.92-clock*2.8)),8.);
+          float glow=(1.-smoothstep(.0,1.,d))*.37 + (1.-smoothstep(.0,.23,d))*.6;
+          gl_FragColor=vec4(tint*(.85+spark),glow*(.55+spark*.45)*gain);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`,
+    }));
     this.routePulseMat = this.trackMat(
       new THREE.MeshBasicMaterial({
         color: 0xfff0b3,
@@ -114,7 +129,7 @@ export class VfxRenderer {
       new THREE.MeshBasicMaterial({
         color: 0xffffff,
         transparent: true,
-        opacity: 0.72,
+        opacity: 0.42,
         side: THREE.DoubleSide,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
@@ -253,8 +268,20 @@ export class VfxRenderer {
     const pts = S.route.cells.map(
       c => new THREE.Vector3(gridToWorldX(gxOf(c) + 0.5), 0.075, gridToWorldZ(gyOf(c) + 0.5)),
     );
-    const geo = new THREE.BufferGeometry().setFromPoints(pts);
-    this.routeLine = new THREE.Line(geo, this.routeMat);
+    const ribbon: number[] = [], uv: number[] = [];
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i-1], b = pts[i];
+      for (const k of [0,1,2,2,1,3]) {
+        const side = k%2 ? 1 : -1;
+        const point = k < 2 ? a : b;
+        ribbon.push(point.x-(b.z-a.z)*side*.14,.065,point.z+(b.x-a.x)*side*.14);
+        uv.push(k<2 ? i-1 : i,side);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position',new THREE.Float32BufferAttribute(ribbon,3));
+    geo.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));
+    this.routeLine = new THREE.Mesh(geo, this.routeMat);
     this.group.add(this.routeLine);
 
     // Merge the direction chevrons into one buffer, rebuilt only on route changes.
@@ -283,9 +310,11 @@ export class VfxRenderer {
       this.lastRoute = S.route;
     }
     // Keep route crystal-clear under dark boss / void / frost weather themes
-    this.routeMat.color.copy(darkTheme ? COL_ROUTE_DARK : COL_ROUTE_NORMAL);
-    this.routeMat.opacity = (darkTheme ? 0.72 : 0.56) + Math.sin(time * 2.5) * 0.16;
-    this.routePulseMat.opacity = darkTheme ? 0.98 : 0.86;
+    this.routeMat.uniforms.tint.value.copy(darkTheme ? COL_ROUTE_DARK : COL_ROUTE_NORMAL);
+    this.routeMat.uniforms.clock.value = time;
+    const density = Math.min(1, 240 / Math.max(1, S.route?.cells.length ?? 0));
+    this.routeMat.uniforms.gain.value = (isFlyWave ? .26 : S.phase === 'COMBAT' ? .66 : .94) * Math.sqrt(density);
+    this.routePulseMat.opacity = (darkTheme ? .86 : .76) * Math.sqrt(density);
     this.airTrackMat.opacity = isFlyWave ? 0.74 + Math.sin(time * 4) * 0.16 : 0.12;
 
     // 1. Batched Beams
@@ -321,7 +350,7 @@ export class VfxRenderer {
       const p = S.pillars[i];
       const frac = Math.max(0, p.life / p.maxLife);
       this.dummy.position.set(gridToWorldX(p.x), 0.04, gridToWorldZ(p.y));
-      const r = p.width * (0.65 + (1 - frac) * 0.55);
+      const r = .45 * p.width * (0.65 + (1 - frac) * 0.55);
       this.dummy.scale.set(r, 1, r);
       this.dummy.updateMatrix();
       this.pillarMesh.setMatrixAt(pCount, this.dummy.matrix);
@@ -434,7 +463,7 @@ export class VfxRenderer {
         slot.cloudGroup.rotation.y = time * 0.85;
         slot.cloudMat.color.setHex(isDoom ? 0x451b2e : 0x2c4266);
         slot.cloudMat.emissive.setHex(isDoom ? 0xff4578 : 0x5cc5ff);
-        slot.cloudMat.opacity = alpha * 0.85;
+        slot.cloudMat.opacity = alpha * 0.45;
       }
     }
   }
@@ -459,10 +488,10 @@ export class VfxRenderer {
     if (S.phase === 'COMBAT' && S.enemies.length > 0) {
       for (let i = 0; i < S.enemies.length; i++) {
         const e = S.enemies[i];
-        if (e.dead || e.hp >= e.maxHp * 0.999) continue;
+        if (e.dead || (!e.trait && e.hp >= e.maxHp * 0.999)) continue;
         this.projVec.set(
           gridToWorldX(e.x),
-          e.fly ? 2.35 : e.isBoss ? 1.55 : 0.95,
+          e.fly ? 2.55 : e.isBoss ? 3.9 : 1.23,
           gridToWorldZ(e.y),
         );
         this.projVec.project(camera);
@@ -471,6 +500,16 @@ export class VfxRenderer {
         const sy = (-this.projVec.y * 0.5 + 0.5) * height;
         if (sx < -30 || sx > width + 30 || sy < -20 || sy > height + 20) continue;
 
+        if (e.trait) {
+          ctx.save();
+          ctx.font = 'bold 10px system-ui';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = '#111426ee';
+          ctx.fillRect(sx-14,sy-19,28,14);
+          ctx.fillStyle = '#ffcd80';
+          ctx.fillText(traits[e.trait][0],sx,sy-8);
+          ctx.restore();
+        }
         const bw = e.isBoss ? 56 : 26;
         const bh = e.isBoss ? 5.5 : 3.2;
         const ratio = Math.max(0, Math.min(1, e.hp / e.maxHp));
@@ -495,7 +534,7 @@ export class VfxRenderer {
     ctx.save();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    for (let i = 0; i < S.floats.length; i++) {
+    for (let i = Math.max(0, S.floats.length - 9); i < S.floats.length; i++) {
       const f = S.floats[i];
       this.projVec.set(gridToWorldX(f.x), Math.max(0.4, f.z), gridToWorldZ(f.y));
       this.projVec.project(camera);

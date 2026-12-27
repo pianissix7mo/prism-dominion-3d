@@ -1,3 +1,4 @@
+import type { Trait } from './invasion';
 import { freshRun, freshReport, ruleFor, haste, overflow, type Run, type Report, type Path } from './progression';
 import { CELLS, ECO, QUAL, WAY_SET, AIR_SEG, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS, ELEM_KEYS, type ElementId } from '../data/elements';
@@ -96,6 +97,15 @@ export interface MirrorMark {
 }
 
 export interface EnemyUnit {
+  age: number;
+  resolve: number;
+  unstoppable: number;
+  budget: number;
+  reflectCd: number;
+  trait?: Trait;
+  titan: boolean;
+  invulnerable: number;
+  lastStand: boolean;
   shield?: number;
   enraged?: boolean;
   id: number;
@@ -143,6 +153,7 @@ export interface EnemyUnit {
 }
 
 export interface SpawnSpec {
+  trait?: Trait;
   t: number;
   kind: string;
   name: string;
@@ -446,7 +457,7 @@ export function createInitialState(seed = 1): GameState {
     activeBpId: 'diag_blade',
     previewBpId: null,
     coachOn: true,
-    coachCollapsed: false,
+    coachCollapsed: true,
     showTips: false,
     advice: {
       nextBpCells: [],
@@ -982,12 +993,14 @@ export function evaluateThreat(S: GameState): { label: string; color: string; ra
 
 // VFX Queue Spawners (throttled cleanly for 5x speed stability)
 export function spawnRing(S: GameState, x: number, y: number, col: string, maxR: number, dur = 0.35): void {
-  const cap = S.speed >= 5 ? 32 : 56;
+  const cap = S.speed >= 5 ? 18 : 30;
   if (S.rings.length < cap) S.rings.push({ x, y, col, maxR, life: dur, maxLife: dur });
 }
 
 export function spawnPillar(S: GameState, x: number, y: number, col: string, width = 1.0, dur = 0.55): void {
-  const cap = S.speed >= 5 ? 16 : 28;
+  const last = S.pillars.at(-1);
+  if (last && last.maxLife - last.life < .12 && Math.abs(last.x-x)+Math.abs(last.y-y) < 1) return;
+  const cap = S.speed >= 5 ? 8 : 14;
   if (S.pillars.length < cap) S.pillars.push({ x, y, col, width, life: dur, maxLife: dur });
 }
 

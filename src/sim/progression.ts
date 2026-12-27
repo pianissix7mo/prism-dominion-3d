@@ -33,6 +33,7 @@ export function freshRun() {
   return {
     ranks: { power: 0, haste: 0, reach: 0, quarry: 0, hunter: 0, harvest: 0 },
     offers: [] as Blessing[],
+    seed: 0,
     auto: false,
     reserve: 100,
     lastBuy: '',
@@ -43,6 +44,7 @@ export type Run = ReturnType<typeof freshRun>;
 export function readRun(saved?: Run): Run {
   const run = freshRun();
   if (!saved) return run;
+  run.seed = saved.seed >>> 0;
   run.auto = saved.auto === true;
   if (Number.isSafeInteger(saved.reserve) && saved.reserve >= 0) run.reserve = saved.reserve;
   for (const id of blessingIds) {
@@ -122,7 +124,7 @@ export function bossSkill(wave: number) {
 
 // Short rolling samples keyed by tower ID retain contributions from fused or sold towers.
 export function freshReport() {
-  return { wave: 0, total: 0, rows: new Map<number, {
+  return { wave: 0, total: 0, leaked: 0, lost: 0, rows: new Map<number, {
     tower: GemCell; damage: number; hits: Float64Array; bucket: number;
   }>() };
 }
