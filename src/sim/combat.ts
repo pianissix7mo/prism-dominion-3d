@@ -1,3 +1,4 @@
+import { bossSkill, haste, overflow, invest, offerBlessings, recordDamage } from './progression';
 import { AIR_SEG, CELLS, ECO, N, WAY, fmtNum, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS } from '../data/elements';
 import { SPECIALS } from '../data/specials';
@@ -15,6 +16,7 @@ import {
   spawnRune,
   spawnShards,
   syncCombatDrones,
+  syncQuarryDrones,
   totalWaveClearIncome,
   type EnemyUnit,
   type GameState,
@@ -120,6 +122,7 @@ export function spawnEnemy(S: GameState, spec: SpawnSpec): void {
     name: spec.name,
     x: WAY[0].x + 0.5,
     y: WAY[0].y + 0.5,
+    shield: spec.isBoss ? Math.ceil(spec.hp * 0.10) : 0,
     hp: spec.hp,
     maxHp: spec.hp,
     armor: spec.armor,
@@ -311,6 +314,21 @@ export function detonateMirror(S: GameState, e: EnemyUnit): void {
   });
 }
 
+function spawnGuards(S: GameState, boss: EnemyUnit) {
+  for (let i = 0; i < 2; i++) {
+    spawnEnemy(S, {
+      t: 0, kind: 'fast', name: '裂晶卫士', hp: Math.ceil(boss.maxHp * 0.05),
+      armor: boss.armor * 0.5, speed: boss.speed * 1.3, bounty: 0,
+      leak: 1, fly: false, isBoss: false, regen: false,
+    });
+    const guard = S.enemies[S.enemies.length - 1];
+    guard.dist = Math.max(0, boss.dist - i * 0.8);
+    guard.left = boss.left + boss.dist - guard.dist;
+    guard.x = boss.x;
+    guard.y = boss.y;
+  }
+}
+
 export function killEnemy(S: GameState, e: EnemyUnit, tower: GemCell | null): void {
   e.dead = true;
   const bonusGold = e.midasT > 0 ? Math.max(1, Math.round(e.bounty * e.midasMult)) : 0;
@@ -333,6 +351,7 @@ export function killEnemy(S: GameState, e: EnemyUnit, tower: GemCell | null): vo
     e.isBoss ? 26 : 6,
   );
   if (e.isBoss) {
+    if (bossSkill(S.wave) === '分裂') spawnGuards(S, e);
     S.shake = Math.max(S.shake, 10);
     spawnRing(S, e.x, e.y, '#eb7c85', 3.4, 0.65);
     spawnRing(S, e.x, e.y, '#ffe399', 2.0, 0.45);
@@ -380,11 +399,25 @@ export function applyDamage(
   if (!opts.pure) d *= armorFactor(e.armor - (e.shredT > 0 ? e.shred : 0));
   if (e.ampT > 0) d *= 1 + e.amp;
   d = Math.max(1, d);
-  const dealt = Math.min(e.hp, d);
+  if (e.isBoss) d *= 1 + S.run.ranks.hunter * 0.25;
+  const absorbed = Math.min(e.shield || 0, d);
+  if (absorbed) {
+    e.shield = (e.shield || 0) - absorbed;
+    d -= absorbed;
+    if (!e.shield) spawnRing(S, e.x, e.y, '#70e7ff', 1.65, 0.45);
+  }
+  const dealt = absorbed + Math.min(e.hp, d);
   e.hp -= d;
+  if (e.isBoss && !e.enraged && e.hp <= e.maxHp / 2) {
+    e.enraged = true;
+    e.speed *= 1.25;
+    if (bossSkill(S.wave) === '召唤') spawnGuards(S, e);
+    spawnRing(S, e.x, e.y, '#ff685a', 2.4, 0.55);
+  }
   e.hitFlash = 1;
   S.totalDmg += dealt;
   if (tower) {
+    recordDamage(S, tower, dealt);
     tower.dmg += dealt;
     tower.waveDmg = (tower.waveDmg || 0) + dealt;
   }
@@ -415,11 +448,12 @@ export function applyDamage(
     Sound.hit(tower?.specId || tower?.elem || 'std', false);
   }
 
-  if (!e.dead && opts.execPct) {
+  if (!e.dead && e.hp > 0 && !e.shield && opts.execPct) {
     const th = e.isBoss ? opts.execBoss || 0.05 : opts.execPct;
     if (e.hp / e.maxHp <= th) {
       S.totalDmg += e.hp;
       if (tower) {
+        recordDamage(S, tower, e.hp);
         tower.dmg += e.hp;
         tower.waveDmg += e.hp;
       }
@@ -630,9 +664,11 @@ function stepDrones(S: GameState, dt: number): void {
         (1 + S.tech.spd * 0.08) *
         (1 + (owner.auraSpd || 0)) *
         (S.overdriveT > 0 ? 1.45 : 1);
-      d.cd = 1 / droneSpd;
+      const bonus = haste(S, owner);
+      const interval = 1 / (droneSpd * bonus);
+      d.cd = interval >= dt ? Math.max(0, d.cd + interval) : interval;
       const dmg =
-        (sp.droneDmg || 50) *
+        (sp.droneDmg || 50) * overflow(droneSpd, bonus) *
         st.m *
         (target.fly ? sp.airBonus || 1 : 1) *
         execMult(target, sp.execScale ? sp.execScale * 0.4 : 0);
@@ -2060,7 +2096,8 @@ export function stepSim(S: GameState, dt: number): boolean {
     if (!g || g.type !== 'GEM' || g.cand) continue;
     if (g.cd > 0) g.cd -= dt;
     if (g.cd <= 0 && S.enemies.length > 0 && fireTower(S, g)) {
-      g.cd = 1 / gemStat(S, g).rate;
+      const interval = 1 / gemStat(S, g).rate;
+      g.cd = interval >= dt ? Math.max(0, g.cd + interval) : interval;
     }
   }
 
@@ -2129,6 +2166,8 @@ export function stepSim(S: GameState, dt: number): boolean {
       .filter(g => g.waveDmg > 0)
       .sort((a, b) => b.waveDmg - a.waveDmg)[0];
     if (mvp) mvp.mvp = (mvp.mvp || 0) + 1;
+    if (invest(S)) syncQuarryDrones(S);
+    if (S.wave % 5 === 0) offerBlessings(S);
     Sound.clear();
     if (S.wave === 20 && !S.endless) {
       S.phase = 'VICTORY';

@@ -1,3 +1,5 @@
+import { freezeEndSnapshot } from './combat';
+import { freshReport, readRun, type Run } from './progression';
 import { CELLS, ECO } from '../data/constants';
 import { computeCoachAdvice } from './coach';
 import {
@@ -16,6 +18,8 @@ export const SAVE_KEY = 'prism_dominion_3d_save';
 export const SAVE_VERSION = 1;
 
 export interface SavedGameSnapshot {
+  run?: Run;
+  endSnapshot?: GameState["endSnapshot"];
   version: number;
   savedAt: number;
   wave: number;
@@ -78,6 +82,8 @@ export function serializeGameState(S: GameState): SavedGameSnapshot {
 
   return {
     version: SAVE_VERSION,
+    run: readRun(S.run),
+    endSnapshot: S.endSnapshot,
     savedAt: Date.now(),
     wave: S.wave,
     phase: safePhase,
@@ -124,6 +130,8 @@ export function deserializeIntoState(S: GameState, snap: SavedGameSnapshot): boo
   if (!validateSavePayload(snap)) return false;
 
   S.cells = snap.cells.map(cell => (cell ? { ...cell } : null));
+  S.run = readRun(snap.run);
+  S.report = freshReport();
   S.wave = snap.wave;
   S.phase = snap.phase === 'COMBAT' ? 'READY' : snap.phase;
   S.endless = !!snap.endless;
@@ -183,10 +191,11 @@ export function deserializeIntoState(S: GameState, snap: SavedGameSnapshot): boo
   S.shake = 0;
   S.flashAlpha = 0;
   S.cameraFocusEvent = null;
-  S.endSnapshot = null;
+  S.endSnapshot = S.phase === 'VICTORY' ? snap.endSnapshot ?? null : null;
   S.spellCd = { overdrive: 0, orbital: 0 };
   S.overdriveT = 0;
 
+  if (S.phase === 'VICTORY' && !S.endSnapshot) freezeEndSnapshot(S, true);
   S.boardVersion++;
   reroute(S);
   syncQuarryDrones(S);

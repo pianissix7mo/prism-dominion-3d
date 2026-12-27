@@ -1,3 +1,4 @@
+import { freshRun, freshReport, ruleFor } from './progression';
 import { CELLS, ECO, QUAL, WAY_SET, coordLabel, fmtNum, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS, ELEM_KEYS, type ElementId } from '../data/elements';
 import { SPECIALS } from '../data/specials';
@@ -62,6 +63,7 @@ export function createGemObj(
     c,
     elem,
     q,
+    path: opts.path,
     specId: opts.specId ?? null,
     star: opts.star ?? 0,
     mvp: opts.mvp ?? 0,
@@ -93,6 +95,8 @@ function cloneBoard(cells: BoardCell[]): BoardCell[] {
 }
 
 export function initGame(S: GameState, diffIdx = S.diff): void {
+  S.run = freshRun();
+  S.report = freshReport();
   const prevBp = S.activeBpId;
   const prevCoach = S.coachOn;
   S.diff = diffIdx;
@@ -573,6 +577,7 @@ export function fuseSpecial(
   }
 
   const fused = createGemObj(S, anchor.c, null, 3, {
+    path: anchor.path,
     specId: sp.id,
     star: maxStar,
     mvp: sumMvp,
@@ -1003,11 +1008,14 @@ export function castOrbitalStrike(S: GameState): boolean {
 }
 
 export function startWave(S: GameState): boolean {
-  if (S.phase !== 'READY') return false;
+  if (S.phase !== 'READY' || S.run.offers.length) return false;
+  S.report = freshReport();
+  S.report.wave = S.wave;
+  const rule = ruleFor(S);
   const w = getWaveSpec(S.wave);
   const diffM = ECO.diff[S.diff].hpMult;
   const riskM = ECO.risks[S.risk].hpMult;
-  const goldM = ECO.risks[S.risk].goldMult;
+  const goldM = ECO.risks[S.risk].goldMult * rule.gold * (1 + S.run.ranks.harvest * 0.15);
 
   const q: SpawnSpec[] = [];
   for (let i = 0; i < w.count; i++) {
@@ -1016,8 +1024,8 @@ export function startWave(S: GameState): boolean {
       kind: w.kind,
       name: w.name,
       hp: Math.round(w.hp * diffM * riskM),
-      armor: w.armor,
-      speed: w.speed,
+      armor: w.armor + rule.armor,
+      speed: w.speed * rule.speed,
       bounty: Math.max(1, Math.round(w.bounty * goldM)),
       leak: 1,
       fly: !!w.fly,
@@ -1033,8 +1041,8 @@ export function startWave(S: GameState): boolean {
         kind: 'boss',
         name: w.boss.name,
         hp: Math.round(w.boss.hp * diffM * riskM),
-        armor: w.boss.armor,
-        speed: w.boss.speed,
+        armor: w.boss.armor + rule.armor,
+        speed: w.boss.speed * rule.speed,
         bounty: Math.max(10, Math.round(w.boss.bounty * goldM)),
         leak: w.boss.leak,
         fly: false,

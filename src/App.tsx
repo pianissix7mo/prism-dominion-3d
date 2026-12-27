@@ -1,3 +1,5 @@
+import { AutoMine, BlessingDraft, Evolution, RunIntel } from './ui/RunPanels';
+import { bossSkill, ruleFor } from './sim/progression';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -313,6 +315,7 @@ export default function App() {
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (S.run.offers.length) return;
       if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.target instanceof HTMLElement &&
           (e.target.isContentEditable || e.target.closest('input, textarea, select'))) return;
@@ -396,6 +399,7 @@ export default function App() {
   }, [started, S, sync, contextLost, webglError]);
 
   // Derived HUD data (cheap per-sync calculations)
+  const rule = ruleFor(S);
   const waveSpec = getWaveSpec(S.wave);
   const selG = selectedGem(S);
   const selCellObj = S.selectedCell >= 0 ? S.cells[S.selectedCell] : null;
@@ -464,6 +468,7 @@ export default function App() {
             <span className="tabular text-[#fff0b8] font-extrabold">
               W{S.wave}
               {!S.endless ? '/20' : ' ∞'}
+              {S.endless && S.wave >= 25 && <small title={rule.detail}> · {rule.name}</small>}
             </span>
             <span
               className="px-1.5 py-0.5 rounded text-[10px] font-bold"
@@ -704,11 +709,14 @@ export default function App() {
             {started && activeBoss && (
               <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 w-[min(420px,68%)] bg-[#140b15]/95 border border-[#ff5475] rounded-lg px-3 py-2 shadow-xl">
                 <div className="flex items-center justify-between text-xs font-bold mb-1">
-                  <span className="text-[#ff94a8]">☠ 首领 · {activeBoss.name}</span>
+                  <span className="text-[#ff94a8]">☠ {activeBoss.name} · {activeBoss.enraged ? '狂暴' : bossSkill(S.wave)}</span>
                   <span className="tabular text-[#ffe0e6]">
                     {fmtNum(activeBoss.hp)} / {fmtNum(activeBoss.maxHp)}
                   </span>
                 </div>
+                {!!activeBoss.shield && (
+                  <div className="text-[11px] text-[#8beaff] mb-1">◆ 护盾 {fmtNum(activeBoss.shield)}</div>
+                )}
                 <div className="w-full h-2 rounded bg-[#2d1320] overflow-hidden">
                   <div
                     className="h-full bg-gradient-to-r from-[#ff3860] to-[#ff9472]"
@@ -1089,7 +1097,7 @@ export default function App() {
                 矿工 {S.miners}/{ECO.minerMax} · D
               </span>
               <span className="text-[11px] font-bold text-[#ffe599] tabular">
-                +1 ({fmtNum(ECO.minerCost(S.miners))}g)
+                {S.miners >= ECO.minerMax ? '已满员' : `+1 (${fmtNum(ECO.minerCost(S.miners))}g)`}
               </span>
             </button>
 
@@ -1130,7 +1138,7 @@ export default function App() {
 
           {/* Selected Tower / Wall Inspector */}
           {(selG || selWall) && (
-            <div className="p-2.5 bg-[#121a30] border-b border-[rgba(232,192,108,0.26)]">
+            <div className="p-2.5 max-h-[45vh] overflow-y-auto custom-scroll bg-[#121a30] border-b border-[rgba(232,192,108,0.26)]">
               {selG ? (
                 (() => {
                   const st = gemStat(S, selG);
@@ -1173,7 +1181,7 @@ export default function App() {
                         </div>
                         <div className="text-right shrink-0">
                           <div className="text-[12px] font-extrabold text-[#79f2c8] tabular">
-                            {fmtNum(st.dps)} DPS
+                            {fmtNum(st.dps)} 理论 DPS
                           </div>
                           <div className="text-[10px] text-[#9aa7c4] tabular">
                             覆盖 {gemCoverage(S, selG)} 步
@@ -1202,6 +1210,7 @@ export default function App() {
 
                       <div className="text-[10px] leading-snug text-[#b5c2de]">{st.desc}</div>
 
+                      <Evolution S={S} sync={sync} g={selG} />
                       {aura && (
                         <div className="text-[10px] px-2 py-1 rounded bg-[#182738] border border-[#5ce4ff]/40 text-[#9ff4ff]">
                           ✦ 范围 {aura.r.toFixed(1)} 光环：攻速+{Math.round(aura.spd * 100)}% 伤害+
@@ -1393,7 +1402,7 @@ export default function App() {
           </nav>
 
           {/* Tab Body */}
-          <div className="flex-1 overflow-y-auto custom-scroll p-2.5 flex flex-col gap-2">
+          <div key={S.activeTab} className="flex-1 overflow-y-auto custom-scroll p-2.5 flex flex-col gap-2">
             {/* TAB 1: 36-TOWER RECIPE TREE */}
             {S.activeTab === 'recipes' && (
               <>
@@ -1577,6 +1586,8 @@ export default function App() {
                   </div>
                 </div>
 
+                <AutoMine S={S} sync={sync} />
+
                 {/* Quality Forge Lv 1 -> 9 */}
                 <div className="rounded-lg p-2.5 bg-[#141c33] border border-[rgba(154,174,214,0.2)]">
                   <div className="flex items-center justify-between text-xs font-bold mb-1.5">
@@ -1747,13 +1758,14 @@ export default function App() {
                   </div>
                   <div className="grid grid-cols-3 gap-1.5 text-[11px] tabular text-[#c8d4f0] mb-1.5">
                     <div>数量: {waveSpec.count}</div>
-                    <div>血量: {fmtNum(waveSpec.hp * ECO.diff[S.diff].hpMult)}</div>
-                    <div>护甲: {waveSpec.armor}</div>
+                    <div>血量: {fmtNum(waveSpec.hp * ECO.diff[S.diff].hpMult * ECO.risks[S.risk].hpMult)}</div>
+                    <div>护甲: {waveSpec.armor + rule.armor}</div>
                   </div>
                   {waveSpec.boss && (
                     <div className="text-[11px] text-[#ff99a8] font-bold">
-                      ☠ 首领：{waveSpec.boss.name}（HP {fmtNum(waveSpec.boss.hp)}，甲{' '}
-                      {waveSpec.boss.armor}）
+                      ☠ 首领：{waveSpec.boss.name}（HP {fmtNum(waveSpec.boss.hp * ECO.diff[S.diff].hpMult * ECO.risks[S.risk].hpMult)}，甲{' '}
+                      {waveSpec.boss.armor + rule.armor}）
+                      <div>10% 护盾 · 半血移速 +25% · {bossSkill(S.wave) === '召唤' ? '半血召唤双卫' : '阵亡分裂为双卫'}</div>
                     </div>
                   )}
                   <div className="text-[10px] text-[#9aa7c4] mt-1">
@@ -1768,6 +1780,8 @@ export default function App() {
                             : '善用斜阵迷宫拉长敌人行进路程，配合光环塔集中输出。'}
                   </div>
                 </div>
+
+                <RunIntel S={S} sync={sync} />
 
                 {/* 20-Wave Campaign Strip */}
                 <div className="rounded-lg p-2.5 bg-[#141c33] border border-[rgba(154,174,214,0.2)]">
@@ -1899,6 +1913,8 @@ export default function App() {
       )}
 
       {/* === PAUSE MODAL === */}
+      {started && S.run.offers.length > 0 && <BlessingDraft S={S} sync={sync} />}
+
       {started && S.paused && S.phase !== 'VICTORY' && S.phase !== 'DEFEAT' && (
         <div className="modal-backdrop">
           <div className="modal-card text-center">

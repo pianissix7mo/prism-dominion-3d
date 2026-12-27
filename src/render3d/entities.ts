@@ -262,7 +262,7 @@ export class InstancedEntities {
       const hover = e.fly
         ? 1.75 + Math.sin(time * 5.2 + e.id) * 0.16
         : 0.38 + Math.abs(Math.sin(time * 7.0 + e.id)) * 0.08;
-      const sc = e.isBoss ? 1.85 : e.kind === 'armor' ? 1.15 : e.kind === 'fast' ? 0.85 : 1.0;
+      const sc = e.isBoss ? (e.enraged ? 2.16 : 1.85) : e.kind === 'armor' ? 1.15 : e.kind === 'fast' ? 0.85 : 1.0;
 
       this.dummy.position.set(wx, hover, wz);
       this.dummy.rotation.set(
@@ -279,7 +279,7 @@ export class InstancedEntities {
       this.enemyMesh.setMatrixAt(eCount, this.dummy.matrix);
 
       // Color reflects type + status effects (hitFlash, frost slow, poison, midas gold) — zero GC alloc
-      this.tmpColor.setHex(ENEMY_COLORS[e.kind] || 0x9aa4b8);
+      this.tmpColor.setHex(e.shield ? 0x65dfff : e.enraged ? 0xff682f : ENEMY_COLORS[e.kind] || 0x9aa4b8);
       if (e.slowT > 0) this.tmpColor.lerp(COL_SLOW, 0.5);
       if (e.poisons.length > 0) this.tmpColor.lerp(COL_POISON, 0.45);
       if (e.midasT > 0) this.tmpColor.lerp(COL_MIDAS, 0.45);

@@ -1,3 +1,4 @@
+import { freshRun, freshReport, ruleFor, haste, overflow, type Run, type Report, type Path } from './progression';
 import { CELLS, ECO, QUAL, WAY_SET, AIR_SEG, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS, ELEM_KEYS, type ElementId } from '../data/elements';
 import { SPECIALS, type RecipeReq } from '../data/specials';
@@ -13,6 +14,7 @@ export interface WallCell {
 }
 
 export interface GemCell {
+  path?: Path;
   type: 'GEM';
   id: number;
   c: number;
@@ -94,6 +96,8 @@ export interface MirrorMark {
 }
 
 export interface EnemyUnit {
+  shield?: number;
+  enraged?: boolean;
   id: number;
   kind: string;
   name: string;
@@ -303,6 +307,8 @@ export interface CameraFocusEvent {
 }
 
 export interface GameState {
+  run: Run;
+  report: Report;
   rnd: () => number;
   cells: BoardCell[];
   boardVersion: number;
@@ -401,6 +407,8 @@ export const mulberry = (seed: number): (() => number) => {
 
 export function createInitialState(seed = 1): GameState {
   return {
+    run: freshRun(),
+    report: freshReport(),
     rnd: mulberry(seed),
     cells: new Array<BoardCell>(CELLS).fill(null),
     boardVersion: 1,
@@ -695,9 +703,11 @@ export interface ComputedGemStat {
 }
 
 export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
-  const starDmg = Math.pow(1.32, g.star || 0);
-  const starSpd = 1 + 0.06 * (g.star || 0);
-  const starRng = 0.18 * (g.star || 0);
+  const ranks = S.run.ranks;
+  const starDmg = Math.pow(1.32, g.star || 0) * Math.pow(1.12, ranks.power) * (g.path === 'sun' ? 1.35 : 1);
+  const speedBonus = haste(S, g);
+  const starSpd = (1 + 0.06 * (g.star || 0)) * speedBonus;
+  const starRng = 0.18 * (g.star || 0) + ranks.reach * 0.2 + (g.path === 'sky' ? 1.2 : 0) + ruleFor(S).range;
   const mvpM = 1 + 0.1 * (g.mvp || 0);
   const auraDmgM = 1 + (g.auraDmg || 0);
   const auraSpdM = 1 + (g.auraSpd || 0);
@@ -714,8 +724,10 @@ export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
       ? 1 + Math.min(sp.treasuryCap || 2, Math.floor(S.gold / 100) * sp.treasuryPct)
       : 1;
     const m = starDmg * mvpM * techDmg * auraDmgM * treasM * (g.pow || 1);
-    const dmg = Math.round((sp.dmg + (g.greedBonus || 0)) * m);
-    const rate = +(sp.rate * starSpd * techSpd * auraSpdM).toFixed(2);
+    const rawRate = sp.rate * starSpd * techSpd * auraSpdM;
+    const extra = overflow(rawRate / speedBonus, speedBonus);
+    const dmg = Math.round((sp.dmg + (g.greedBonus || 0)) * m * extra);
+    const rate = +(rawRate / extra).toFixed(2);
     const range = +(sp.range + starRng).toFixed(2);
     const critC = Math.min(0.98, (sp.critC || 0) + bonusCrit);
     const critX = (sp.critX || 2.0) + auraCritDmgAdd;
@@ -778,8 +790,10 @@ export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
   const E = ELEMENTS[g.elem!];
   const Q = QUAL[g.q];
   const m = starDmg * mvpM * techDmg * auraDmgM;
-  const dmg = Math.round(E.dmg * Q.mult * m);
-  const rate = +(E.rate * Q.rateAdd * starSpd * techSpd * auraSpdM).toFixed(2);
+  const rawRate = E.rate * Q.rateAdd * starSpd * techSpd * auraSpdM;
+  const extra = overflow(rawRate / speedBonus, speedBonus);
+  const dmg = Math.round(E.dmg * Q.mult * m * extra);
+  const rate = +(rawRate / extra).toFixed(2);
   const range = +(E.range + Q.rangeAdd + starRng).toFixed(2);
   const critC = Math.min(0.95, (E.critC ? E.critC[g.q] : 0) + bonusCrit);
   const critX = (E.critX ? E.critX[g.q] : 2.0) + auraCritDmgAdd;
@@ -931,7 +945,7 @@ export function towerWaveGoldBonus(S: GameState): number {
 export function totalWaveClearIncome(S: GameState): number {
   return (
     ECO.baseWaveGold +
-    S.miners * ECO.minerYield(S.minerEffLv) +
+    Math.round(S.miners * ECO.minerYield(S.minerEffLv) * (1 + S.run.ranks.quarry * 0.15)) +
     interestPreview(S) +
     ECO.risks[S.risk].bonusClear +
     towerWaveGoldBonus(S)
@@ -942,13 +956,14 @@ export function evaluateThreat(S: GameState): { label: string; color: string; ra
   const w = getWaveSpec(S.wave);
   const diffM = ECO.diff[S.diff].hpMult;
   const riskM = ECO.risks[S.risk].hpMult;
+  const rule = ruleFor(S);
   const aMult = (a: number) => (a >= 0 ? 20 / (20 + a) : 1 - a * 0.03);
-  let ehp = (w.count * w.hp * diffM * riskM) / aMult(w.armor);
+  let ehp = (w.count * w.hp * diffM * riskM) / aMult(w.armor + rule.armor);
   if (w.boss) {
-    ehp += ((w.bossCount || 1) * w.boss.hp * diffM * riskM) / aMult(w.boss.armor);
+    ehp += ((w.bossCount || 1) * w.boss.hp * diffM * riskM) * 1.2 / (aMult(w.boss.armor + rule.armor) * (1 + S.run.ranks.hunter * 0.25));
   }
   const pathLen = w.fly ? AIR_SEG.len : S.route ? S.route.steps : 74;
-  const reqDps = ehp / Math.max(14, pathLen / w.speed + w.count * w.gap * 0.55);
+  const reqDps = ehp / Math.max(14, pathLen / (w.speed * rule.speed) + w.count * w.gap * 0.55);
   let teamDps = 0;
   const kept = keptGems(S);
   for (const g of kept) {
