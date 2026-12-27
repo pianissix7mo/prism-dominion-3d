@@ -22,9 +22,9 @@ export class VfxRenderer {
 
   private routeLine: THREE.Line | null = null;
   private routeMat: THREE.LineBasicMaterial;
-  private routePulseMesh: THREE.Points | null = null;
-  private routePulseMat: THREE.PointsMaterial;
-  private lastRouteVersion = -1;
+  private routePulseMesh: THREE.Mesh | null = null;
+  private routePulseMat: THREE.MeshBasicMaterial;
+  private lastRoute: GameState['route'] = null;
 
   private airTrackLine: THREE.Line;
   private airTrackMat: THREE.LineBasicMaterial;
@@ -65,9 +65,10 @@ export class VfxRenderer {
       }),
     );
     this.routePulseMat = this.trackMat(
-      new THREE.PointsMaterial({
+      new THREE.MeshBasicMaterial({
         color: 0xfff0b3,
-        size: 0.26,
+        fog: false,
+        side: THREE.DoubleSide,
         transparent: true,
         opacity: 0.92,
         blending: THREE.AdditiveBlending,
@@ -256,17 +257,30 @@ export class VfxRenderer {
     this.routeLine = new THREE.Line(geo, this.routeMat);
     this.group.add(this.routeLine);
 
-    const pPts: THREE.Vector3[] = [];
-    for (let i = 0; i < pts.length; i += 4) pPts.push(pts[i]);
-    const pGeo = new THREE.BufferGeometry().setFromPoints(pPts);
-    this.routePulseMesh = new THREE.Points(pGeo, this.routePulseMat);
+    // Merge the direction chevrons into one buffer, rebuilt only on route changes.
+    const vertices: number[] = [];
+    for (let i = 1; i < pts.length; i += 4) {
+      const a = pts[i - 1], b = pts[i];
+      const dx = b.x - a.x, dz = b.z - a.z;
+      const vertex = (along: number, across: number) => {
+        vertices.push(a.x + dx * along - dz * across, 0.085, a.z + dz * along + dx * across);
+      };
+      for (const side of [-0.16, 0.16]) {
+        vertex(0.7, 0);
+        vertex(0.36, side);
+        vertex(0.48, 0);
+      }
+    }
+    const pGeo = new THREE.BufferGeometry();
+    pGeo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+    this.routePulseMesh = new THREE.Mesh(pGeo, this.routePulseMat);
     this.group.add(this.routePulseMesh);
   }
 
   update(S: GameState, time: number, isFlyWave: boolean, darkTheme = false): void {
-    if (S.boardVersion !== this.lastRouteVersion) {
+    if (S.route !== this.lastRoute) {
       this.rebuildRouteVisual(S);
-      this.lastRouteVersion = S.boardVersion;
+      this.lastRoute = S.route;
     }
     // Keep route crystal-clear under dark boss / void / frost weather themes
     this.routeMat.color.copy(darkTheme ? COL_ROUTE_DARK : COL_ROUTE_NORMAL);

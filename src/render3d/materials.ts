@@ -23,11 +23,14 @@ function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingCo
 
 function createObsidianTileTextures(): { map: THREE.CanvasTexture; bump: THREE.CanvasTexture } {
   const [c, ctx] = makeCanvas(256, 256);
-  ctx.fillStyle = '#1b2030';
+  const slate = ctx.createLinearGradient(0, 0, 80, 256);
+  slate.addColorStop(0, '#334963');
+  slate.addColorStop(1, '#172438');
+  ctx.fillStyle = slate;
   ctx.fillRect(0, 0, 256, 256);
 
   // Subtle carved stone bevel border
-  ctx.strokeStyle = '#333b54';
+  ctx.strokeStyle = '#50637c';
   ctx.lineWidth = 8;
   ctx.strokeRect(4, 4, 248, 248);
 
@@ -142,8 +145,8 @@ export function createPortalGlyphTexture(glyph: string, hexColor: string): THREE
   // Center crisp Chinese glyph
   ctx.fillStyle = '#ffffff';
   ctx.shadowColor = hexColor;
-  ctx.shadowBlur = 14;
-  ctx.font = 'bold 92px "PingFang SC", "Microsoft YaHei", sans-serif';
+  ctx.shadowBlur = 5;
+  ctx.font = 'bold 120px "PingFang SC", "Microsoft YaHei", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(glyph, 128, 132);
@@ -470,12 +473,14 @@ export class MaterialPool {
           void main() {
             vec2 uv = vUv - 0.5;
             float dist = length(uv) * 2.0;
-            float radial = smoothstep(1.0, 0.18, dist);
+            float radial = 1.0 - smoothstep(0.18, 1.0, dist);
             float n1 = noise(vUv * 5.0 + vec2(uTime * 0.04, -uTime * 0.025));
             float n2 = noise(vUv * 10.0 - vec2(uTime * 0.03, uTime * 0.035));
             float f = n1 * 0.65 + n2 * 0.35;
             vec3 col = mix(uTint, uAccent, smoothstep(0.55, 0.92, f) * 0.45);
-            gl_FragColor = vec4(col, radial * f * 0.52);
+            gl_FragColor = vec4(col, radial * (0.18 + f * 0.72));
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
           }
         `,
       }),

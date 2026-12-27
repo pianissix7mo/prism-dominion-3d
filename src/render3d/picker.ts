@@ -55,6 +55,7 @@ export class BoardPicker3D {
   private auraMat: THREE.MeshBasicMaterial;
 
   // Holographic blueprint walls + preview starlight route
+  private blueprintMap: THREE.CanvasTexture;
   private holoMesh: THREE.InstancedMesh;
   private holoRouteLine: THREE.Line | null = null;
   private holoRouteMat: THREE.LineBasicMaterial;
@@ -208,12 +209,34 @@ export class BoardPicker3D {
     }
 
     // Holographic Blueprint Wall Preview (InstancedMesh)
-    const holoGeo = this.trackGeo(new THREE.BoxGeometry(0.84, 0.44, 0.84));
+    const stencil = document.createElement('canvas');
+    stencil.width = stencil.height = 128;
+    const pen = stencil.getContext('2d')!;
+    pen.fillStyle = 'rgba(255,255,255,0.12)';
+    pen.fillRect(0, 0, 128, 128);
+    pen.strokeStyle = 'rgba(255,255,255,0.55)';
+    pen.lineWidth = 5;
+    pen.strokeRect(4, 4, 120, 120);
+    pen.strokeStyle = '#fff';
+    pen.lineWidth = 10;
+    for (let corner = 0; corner < 4; corner++) {
+      pen.beginPath();
+      pen.moveTo(6, 34);
+      pen.lineTo(6, 6);
+      pen.lineTo(34, 6);
+      pen.stroke();
+      pen.translate(128, 0);
+      pen.rotate(Math.PI / 2);
+    }
+    this.blueprintMap = new THREE.CanvasTexture(stencil);
+    const holoGeo = this.trackGeo(new THREE.BoxGeometry(0.81, 0.23, 0.81));
     const holoMat = this.trackMat(
       new THREE.MeshBasicMaterial({
         color: 0xffffff,
         transparent: true,
-        opacity: 0.38,
+        map: this.blueprintMap,
+        opacity: 0.8,
+        fog: false,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
       }),
@@ -296,7 +319,7 @@ export class BoardPicker3D {
 
       const wx = gridToWorldX(gxOf(c) + 0.5);
       const wz = gridToWorldZ(gyOf(c) + 0.5);
-      this.dummy.position.set(wx, 0.22 * heightScale, wz);
+      this.dummy.position.set(wx, 0.115 * heightScale, wz);
       this.dummy.rotation.set(0, 0, 0);
       this.dummy.scale.set(1, heightScale, 1);
       this.dummy.updateMatrix();
@@ -474,6 +497,8 @@ export class BoardPicker3D {
   }
 
   dispose(): void {
+    this.blueprintMap.dispose();
+    this.holoMesh.dispose();
     if (this.holoRouteLine) this.holoRouteLine.geometry.dispose();
     for (const g of this.geometries) g.dispose();
     for (const m of this.materials) m.dispose();

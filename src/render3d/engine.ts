@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { gridToWorldX, gridToWorldZ } from '../data/constants';
@@ -116,7 +117,12 @@ export class PrismEngine {
   private camera: THREE.PerspectiveCamera;
   private controls: OrbitControls;
   private composer: EffectComposer | null = null;
+  private outputPass: OutputPass | null = null;
   private bloomPass: UnrealBloomPass | null = null;
+  private renderScale = 1;
+  private sampleTime = 0;
+  private sampleFrames = 0;
+  private stableWindows = 0;
   private pmrem: THREE.PMREMGenerator;
   private envRT: THREE.WebGLRenderTarget;
 
@@ -202,15 +208,14 @@ export class PrismEngine {
       powerPreference: 'high-performance',
       alpha: false,
     });
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2),
-    );
+    this.renderer.info.autoReset = false;
+    this.renderer.transmissionResolutionScale = 0.5;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.18;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     if (this.renderer.shadowMap.enabled) {
-      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.renderer.shadowMap.type = THREE.PCFShadowMap;
     }
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -225,6 +230,7 @@ export class PrismEngine {
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
     this.envRT = this.pmrem.fromScene(new RoomEnvironment(), 0.04);
     this.scene.environment = this.envRT.texture;
+    this.scene.environmentIntensity = 0.62;
 
     // 3. Camera & OrbitControls (Right-drag rotate, Wheel zoom, Middle-drag pan, Left-click board interact)
     const w = Math.max(320, container.clientWidth);
@@ -276,8 +282,11 @@ export class PrismEngine {
     if (!this.isSoftwareGl) {
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.36, 0.4, 1.08);
+      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.28, 0.35, 1.12);
       this.composer.addPass(this.bloomPass);
+      // Convert the linear HDR composite to display space exactly once.
+      this.outputPass = new OutputPass();
+      this.composer.addPass(this.outputPass);
     }
 
     // 6. Scene Subsystems
@@ -421,10 +430,10 @@ export class PrismEngine {
 
   setQuality(mode: QualityMode): void {
     this.quality = mode;
-    const dprCap = mode === 'high' ? 2 : mode === 'medium' ? 1.5 : 1;
+    this.renderScale = 1;
+    this.stableWindows = this.sampleFrames = this.sampleTime = 0;
+    this.renderer.transmissionResolutionScale = mode === 'high' ? 0.5 : 0.25;
     if (!this.isSoftwareGl) {
-      const dpr = Math.min(window.devicePixelRatio || 1, dprCap);
-      this.renderer.setPixelRatio(dpr);
       const shadows = mode !== 'low';
       this.renderer.shadowMap.enabled = shadows;
       this.keyLight.castShadow = shadows;
@@ -454,14 +463,41 @@ export class PrismEngine {
     return this.cameraMode;
   }
 
+  // Keep HUD text at native resolution even when the 3D scene is expensive.
+  private resizeScene(w: number, h: number): void {
+    const cap = this.quality === 'high' ? 1.75 : this.quality === 'medium' ? 1.25 : 1;
+    const native = Math.min(window.devicePixelRatio || 1, cap);
+    const softwareRatio = this.quality === 'high' ? 1 : this.quality === 'medium' ? 0.85 : 0.7;
+    const ratio = this.isSoftwareGl ? softwareRatio : native * this.renderScale;
+    this.renderer.setDrawingBufferSize(w, h, ratio);
+    // Composer was constructed at pixel ratio 1. Supply physical sizes, including bloom.
+    if (this.composer && this.quality === 'high') {
+      this.composer.setSize(Math.floor(w * ratio), Math.floor(h * ratio));
+    }
+  }
+
+  private adaptResolution(elapsed: number): void {
+    if (this.isSoftwareGl || document.hidden || elapsed > 0.25) return;
+    this.sampleFrames++;
+    this.sampleTime += elapsed;
+    if (this.sampleTime < 1.5) return;
+    const fps = this.sampleFrames / this.sampleTime;
+    this.sampleFrames = this.sampleTime = 0;
+    // Recover slowly to avoid oscillation around the frame budget.
+    this.stableWindows = fps >= 56 ? this.stableWindows + 1 : 0;
+    const next = fps < 42 ? Math.max(0.7, this.renderScale - 0.15)
+      : this.stableWindows >= 3 ? Math.min(1, this.renderScale + 0.15) : this.renderScale;
+    if (next === this.renderScale) return;
+    this.stableWindows = 0;
+    this.renderScale = next;
+    this.resizeScene(Math.max(200, this.container.clientWidth), Math.max(160, this.container.clientHeight));
+  }
+
   private resize(w: number, h: number): void {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(w, h, false);
-    if (this.composer) this.composer.setSize(w, h);
-    if (this.bloomPass) this.bloomPass.setSize(w, h);
-    const dprCap = this.quality === 'high' ? 2 : this.quality === 'medium' ? 1.5 : 1;
-    const dpr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, dprCap);
+    this.resizeScene(w, h);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.overlayCanvas.width = Math.floor(w * dpr);
     this.overlayCanvas.height = Math.floor(h * dpr);
     this.overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -485,7 +521,7 @@ export class PrismEngine {
         return;
       }
       gl.deleteSync(sync);
-      this.softTimer = window.setTimeout(next, 80);
+      this.rafId = requestAnimationFrame(next);
     };
     this.softTimer = window.setTimeout(poll, 16);
   }
@@ -495,11 +531,12 @@ export class PrismEngine {
     const tick = () => {
       if (this.disposed) return;
       const now = performance.now();
-      const rawDt = Math.min(0.05, Math.max(0.001, (now - this.lastTs) / 1000));
+      const elapsed = Math.max(0.001, (now - this.lastTs) / 1000);
       this.lastTs = now;
 
       if (!this.contextLost) {
-        this.frameStep(rawDt);
+        this.adaptResolution(elapsed);
+        this.frameStep(Math.min(0.05, elapsed), elapsed);
       }
 
       if (this.isSoftwareGl) {
@@ -523,7 +560,7 @@ export class PrismEngine {
     return 'normal';
   }
 
-  private frameStep(rawDt: number): void {
+  private frameStep(rawDt: number, elapsed: number): void {
     const S = this.state;
     let stateChanged = false;
 
@@ -626,6 +663,7 @@ export class PrismEngine {
       this.picker.update(S, S.time);
     }
 
+    this.renderer.info.reset();
     // 5. Render 3D scene (Composer Bloom on GPU High, direct render on Medium/Low/Software GL)
     if (this.composer && this.quality === 'high' && !this.isSoftwareGl) {
       this.composer.render();
@@ -654,7 +692,7 @@ export class PrismEngine {
     // 7. Optional FPS / DrawCalls monitor (throttled to ~2.5Hz)
     if (this.perfEnabled) {
       this.perfFrames++;
-      this.perfAcc += rawDt;
+      this.perfAcc += elapsed;
       if (this.perfAcc >= 0.4) {
         const info = this.renderer.info.render;
         this.lastPerf = {
@@ -698,7 +736,8 @@ export class PrismEngine {
     this.vfx.dispose();
     this.picker.dispose();
     this.mats.dispose();
-    if (this.bloomPass) this.bloomPass.dispose();
+    this.outputPass?.dispose();
+    this.bloomPass?.dispose();
     if (this.composer) this.composer.dispose();
     this.envRT.dispose();
     this.pmrem.dispose();

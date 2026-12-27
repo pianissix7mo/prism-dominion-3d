@@ -313,7 +313,9 @@ export default function App() {
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.target instanceof HTMLElement &&
+          (e.target.isContentEditable || e.target.closest('input, textarea, select'))) return;
       const k = e.key.toLowerCase();
       if (!started) {
         if (k === 'enter' || k === ' ') {
@@ -324,7 +326,12 @@ export default function App() {
         }
         return;
       }
-      if (k === 'a') {
+      if (k === 'd' || k === 'e') {
+        if (e.repeat || S.phase === 'VICTORY' || S.phase === 'DEFEAT' || contextLost || webglError) return;
+        const purchase = k === 'd' ? buyMiner : buyMinerEff;
+        purchase(S, e.shiftKey ? 5 : 1);
+        sync();
+      } else if (k === 'a') {
         if (S.phase === 'PLACE' && !S.forgeMode) {
           autoPlaceBlueprint(S);
           sync();
@@ -386,7 +393,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [started, S, sync]);
+  }, [started, S, sync, contextLost, webglError]);
 
   // Derived HUD data (cheap per-sync calculations)
   const waveSpec = getWaveSpec(S.wave);
@@ -409,24 +416,24 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tick]);
 
-  const readyRecipeCount = useMemo(() => {
-    let n = 0;
-    for (const id of ALL_SPEC_IDS) {
-      if (matchRecipe(S, id)) n++;
-    }
-    return n;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tick]);
-
-  const filteredRecipes = useMemo(() => {
-    return ALL_SPEC_IDS.filter(id => {
-      const sp = SPECIALS[id];
-      if (S.recFilter === 'ready') return !!matchRecipe(S, id);
-      if (S.recFilter !== 'all' && sp.tier !== S.recFilter) return false;
-      return true;
+  // Combat HUD refreshes ~8 times/sec. Only board edits can change ingredients
+  // mid-wave. Outside combat, also refresh on actions such as undo or load.
+  const recipeTick = S.phase === 'COMBAT' ? -1 : tick;
+  const recipes = useMemo(() => {
+    return ALL_SPEC_IDS.map(id => {
+      const match = matchRecipe(S, id);
+      return {
+        id,
+        match,
+        ready: selG ? !!matchRecipe(S, id, selG) : !!match,
+        lamps: recipeLamps(S, id),
+      };
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tick, S.recFilter]);
+  }, [S, S.cells, S.boardVersion, S.phase, selG, recipeTick]);
+  const readyRecipeCount = recipes.filter(r => r.match).length;
+  const filteredRecipes = recipes.filter(({ id, match }) =>
+    S.recFilter === 'ready' ? !!match : S.recFilter === 'all' || SPECIALS[id].tier === S.recFilter,
+  );
 
   const topTowers = useMemo(() => {
     return [...kept].sort((a, b) => b.dmg - a.dmg).slice(0, 8);
@@ -583,7 +590,7 @@ export default function App() {
           <button
             type="button"
             className={`btn-ui ${quality === 'high' ? 'btn-active' : ''}`}
-            title="切换画质档位（高：辉光+阴影+高DPR / 中：阴影+中DPR / 低：极速流畅）"
+            title="切换画质档位（高：辉光+阴影 / 中：阴影 / 低：流畅，3D 分辨率随帧率调整）"
             onClick={() => {
               const next: QualityMode =
                 quality === 'high' ? 'medium' : quality === 'medium' ? 'low' : 'high';
@@ -1071,13 +1078,15 @@ export default function App() {
             <button
               type="button"
               className="flex flex-col items-start px-2 py-1.5 rounded-md bg-[#141c33] border border-[rgba(232,192,108,0.26)] hover:border-[#f0c96e] cursor-pointer text-left"
+              title="雇矿工 (D) · 批量 ×5 (Shift+D)"
+              aria-keyshortcuts="D Shift+D"
               onClick={() => {
                 buyMiner(S, 1);
                 sync();
               }}
             >
               <span className="text-[10px] text-[#9aa7c4]">
-                矿工 {S.miners}/{ECO.minerMax}
+                矿工 {S.miners}/{ECO.minerMax} · D
               </span>
               <span className="text-[11px] font-bold text-[#ffe599] tabular">
                 +1 ({fmtNum(ECO.minerCost(S.miners))}g)
@@ -1087,13 +1096,15 @@ export default function App() {
             <button
               type="button"
               className="flex flex-col items-start px-2 py-1.5 rounded-md bg-[#141c33] border border-[rgba(107,232,255,0.28)] hover:border-[#6be8ff] cursor-pointer text-left"
+              title="升矿效 (E) · 批量 ×5 (Shift+E)"
+              aria-keyshortcuts="E Shift+E"
               onClick={() => {
                 buyMinerEff(S, 1);
                 sync();
               }}
             >
               <span className="text-[10px] text-[#9aa7c4]">
-                矿效 Lv.{S.minerEffLv}
+                矿效 Lv.{S.minerEffLv} · E
               </span>
               <span className="text-[11px] font-bold text-[#8ef2ff] tabular">
                 {S.minerEffLv >= ECO.minerEffMax
@@ -1126,10 +1137,9 @@ export default function App() {
                   const starCost = ECO.starCost(st.tier, selG.star || 0);
                   const aura = towerAuraInfo(selG);
                   const readyFusions = !selG.cand
-                    ? ALL_SPEC_IDS.filter(sid => {
-                        const m = matchRecipe(S, sid);
-                        return !!m && m.gems.some(cell => cell.id === selG.id);
-                      })
+                    ? recipes
+                        .filter(r => r.match?.gems.some(cell => cell.id === selG.id))
+                        .map(r => r.id)
                     : [];
                   return (
                     <div className="flex flex-col gap-2">
@@ -1414,10 +1424,8 @@ export default function App() {
                   ))}
                 </div>
 
-                {filteredRecipes.map(id => {
+                {filteredRecipes.map(({ id, ready, lamps }) => {
                   const sp = SPECIALS[id];
-                  const ready = !!matchRecipe(S, id, selG);
-                  const lamps = recipeLamps(S, id);
                   const owned = ownedSpecCount[id] || 0;
                   const tierCol =
                     sp.tier === 'immortal'
@@ -1527,7 +1535,7 @@ export default function App() {
                         sync();
                       }}
                     >
-                      雇矿工 +1 ({fmtNum(ECO.minerCost(S.miners))}g)
+                      [D] 雇矿工 +1 ({fmtNum(ECO.minerCost(S.miners))}g)
                     </button>
                     <button
                       type="button"
@@ -1538,7 +1546,7 @@ export default function App() {
                         sync();
                       }}
                     >
-                      批量雇矿工 ×5
+                      雇矿工 ×5 (Shift+D)
                     </button>
                     <button
                       type="button"
@@ -1551,7 +1559,7 @@ export default function App() {
                         sync();
                       }}
                     >
-                      矿效 +1 ({fmtNum(ECO.minerEffCost(S.minerEffLv))}g)
+                      [E] 矿效 +1 ({fmtNum(ECO.minerEffCost(S.minerEffLv))}g)
                     </button>
                     <button
                       type="button"
@@ -1564,7 +1572,7 @@ export default function App() {
                         sync();
                       }}
                     >
-                      批量升矿效 ×5
+                      升矿效 ×5 (Shift+E)
                     </button>
                   </div>
                 </div>

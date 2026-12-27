@@ -41,6 +41,7 @@ const STARDUST_COUNT = 280;
 
 export class FloatingIsland {
   readonly group = new THREE.Group();
+  private batches: THREE.InstancedMesh[] = [];
   private geometries: THREE.BufferGeometry[] = [];
   private localTextures: THREE.Texture[] = [];
   private localMaterials: THREE.Material[] = [];
@@ -73,6 +74,23 @@ export class FloatingIsland {
   private trackGeo<T extends THREE.BufferGeometry>(g: T): T {
     this.geometries.push(g);
     return g;
+  }
+
+  // Static repeated details share a single draw per geometry and material.
+  private batch(parent: THREE.Group, geo: THREE.BufferGeometry, mat: THREE.Material, count: number) {
+    const mesh = new THREE.InstancedMesh(geo, mat, count);
+    this.batches.push(mesh);
+    parent.add(mesh);
+    const transform = new THREE.Object3D();
+    let index = 0;
+    return {
+      mesh,
+      transform,
+      append() {
+        transform.updateMatrix();
+        mesh.setMatrixAt(index++, transform.matrix);
+      },
+    };
   }
 
   private buildMainAltarFrame(): void {
@@ -122,7 +140,7 @@ export class FloatingIsland {
 
   private buildCliffUnderbelly(): void {
     // Inverted weathered basalt crag cone made of layered low-poly faceted rock chunks
-    const mainConeGeo = this.trackGeo(new THREE.ConeGeometry(14.8, 11.2, 8, 2));
+    const mainConeGeo = this.trackGeo(new THREE.ConeGeometry(10.2, 11.2, 12, 2));
     // Perturb vertices slightly for organic fantasy crag feel
     const pos = mainConeGeo.attributes.position;
     for (let i = 0; i < pos.count; i++) {
@@ -151,13 +169,14 @@ export class FloatingIsland {
       [10.2, -4.2, 0.4, 0.75],
       [-9.8, -4.4, -1.2, 0.8],
     ];
+    const spikes = this.batch(this.group, spikeGeo, this.mats.basaltCliff, offsets.length);
     for (const [x, y, z, s] of offsets) {
-      const m = new THREE.Mesh(spikeGeo, this.mats.basaltCliff);
+      const m = spikes.transform;
       m.rotation.x = Math.PI;
       m.rotation.y = x * 0.4;
       m.scale.set(s, s * 1.15, s);
       m.position.set(x, y, z);
-      this.group.add(m);
+      spikes.append();
     }
 
     // Glowing arcane crystal stalactites embedded beneath the altar core
@@ -169,11 +188,12 @@ export class FloatingIsland {
       [5.8, -7.1, 4.9, 0.7],
       [4.5, -7.6, -5.8, 0.6],
     ];
+    const stals = this.batch(this.group, stalGeo, stalMat, stalPts.length);
     for (const [x, y, z, s] of stalPts) {
-      const m = new THREE.Mesh(stalGeo, stalMat);
+      const m = stals.transform;
       m.scale.set(s * 0.65, s * 2.1, s * 0.65);
       m.position.set(x, y, z);
-      this.group.add(m);
+      stals.append();
     }
   }
 
@@ -219,8 +239,8 @@ export class FloatingIsland {
   }
 
   private buildWaypointPortals(): void {
-    const discGeo = this.trackGeo(new THREE.PlaneGeometry(1.18, 1.18));
-    const ringGeo = this.trackGeo(new THREE.TorusGeometry(0.56, 0.045, 8, 28));
+    const discGeo = this.trackGeo(new THREE.PlaneGeometry(1.48, 1.48));
+    const ringGeo = this.trackGeo(new THREE.TorusGeometry(0.63, 0.035, 8, 28));
 
     for (const w of WAY) {
       const wx = gridToWorldX(w.x + 0.5);
@@ -369,15 +389,16 @@ export class FloatingIsland {
     const bridge = new THREE.Group();
     const spanSteps = 7;
     const plankGeo = this.trackGeo(new THREE.BoxGeometry(0.55, 0.26, 2.6));
+    const planks = this.batch(bridge, plankGeo, this.mats.bridgeStone, spanSteps);
+    planks.mesh.receiveShadow = true;
     for (let i = 0; i < spanSteps; i++) {
       const t = i / (spanSteps - 1);
       const bx = -14.1 + t * 2.55;
       const archY = Math.sin(t * Math.PI) * 0.36 - 0.14;
-      const plank = new THREE.Mesh(plankGeo, this.mats.bridgeStone);
+      const plank = planks.transform;
       plank.position.set(bx, archY, 0);
       plank.rotation.z = Math.cos(t * Math.PI) * 0.18;
-      plank.receiveShadow = true;
-      bridge.add(plank);
+      planks.append();
     }
     // Glowing leyline strip running across the bridge center
     const flowGeo = this.trackGeo(new THREE.PlaneGeometry(2.8, 0.72));
@@ -388,11 +409,12 @@ export class FloatingIsland {
 
     // Bridge side rune pillars
     const pillarGeo = this.trackGeo(new THREE.BoxGeometry(0.28, 0.85, 0.28));
+    const pillars = this.batch(bridge, pillarGeo, this.mats.gildedRim, 4);
     for (const px of [-13.85, -11.85]) {
       for (const pz of [-1.25, 1.25]) {
-        const p = new THREE.Mesh(pillarGeo, this.mats.gildedRim);
+        const p = pillars.transform;
         p.position.set(px, 0.36, pz);
-        bridge.add(p);
+        pillars.append();
       }
     }
     this.group.add(bridge);
@@ -457,16 +479,6 @@ export class FloatingIsland {
     c1.position.set(0, -11.8, 0);
     this.group.add(c1);
     this.cloudMats.push(m1);
-
-    const m2 = this.mats.createAbyssCloudShader();
-    m2.uniforms.uTint.value.set('#141c38');
-    m2.uniforms.uAccent.value.set('#5078a8');
-    const c2 = new THREE.Mesh(planeGeo, m2);
-    c2.rotation.x = -Math.PI / 2;
-    c2.rotation.z = 1.4;
-    c2.position.set(0, -15.5, 0);
-    this.group.add(c2);
-    this.cloudMats.push(m2);
   }
 
   private buildStardust(): THREE.Points {
@@ -589,6 +601,7 @@ export class FloatingIsland {
   }
 
   dispose(): void {
+    for (const batch of this.batches) batch.dispose();
     for (const g of this.geometries) g.dispose();
     for (const t of this.localTextures) t.dispose();
     for (const m of this.localMaterials) m.dispose();
