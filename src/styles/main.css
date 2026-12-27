@@ -664,3 +664,17 @@ body,
   .hand-dock { padding:4px; }
   .spells-dock { transform:scale(.82); transform-origin:bottom left; }
 }
+
+.formation-panel { background:linear-gradient(115deg,#132c33,#101c29); border:1px solid #325059; padding:9px 11px; border-radius:8px; font-size:11px; color:#afc4cd; }
+.formation-panel header { display:flex; justify-content:space-between; gap:6px; color:#f3d69a; }
+.formation-panel > div { display:grid; grid-template-columns:repeat(3,1fr); gap:4px; margin:7px 0; }
+.formation-panel > div span { text-align:center; background:#0c1923; border:1px solid #294351; border-radius:4px; padding:3px 0; font-variant-numeric:tabular-nums; }
+.formation-panel span[data-lit=true] { background:#153e39; color:#8af7c7; border-color:#458e79; }
+.formation-panel summary { cursor:pointer; color:#98d6e6; }
+.formation-panel p { line-height:1.65; margin:3px 0; }
+
+@media(max-width:1540px) {
+  .topbar-group { gap:4px; }
+  .topbar .btn-ui { padding-inline:7px; }
+  .topbar .stat-chip { padding-inline:6px; }
+}

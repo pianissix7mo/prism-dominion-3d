@@ -1,3 +1,6 @@
+import { lifeCap, milestones } from './sim/formation';
+import { castDecree } from './sim/combat';
+import { FormationPanel } from './ui/RunPanels';
 import { invasion, traits } from './sim/invasion';
 import { AutoMine, BlessingDraft, Evolution, RunIntel } from './ui/RunPanels';
 import { bossSkill, ruleFor } from './sim/progression';
@@ -110,6 +113,12 @@ export default function App() {
     stateRef.current = s;
   }
   const S = stateRef.current;
+  useEffect(() => {
+    try {
+      const value = Number(localStorage.getItem('prism_fx'));
+      if ([.3,.65,1].includes(value)) { S.effects=value; setTick(t=>t+1); }
+    } catch { /* storage unavailable */ }
+  }, [S]);
 
   const webglMountRef = useRef<HTMLDivElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -124,6 +133,7 @@ export default function App() {
   const [quality, setQuality] = useState<QualityMode>('high');
   const [muted, setMuted] = useState<boolean>(() => Sound.isMuted());
   const [visibleToastId, setVisibleToastId] = useState<number>(0);
+  const [saveError, setSaveError] = useState(false);
   const [saveMeta, setSaveMeta] = useState<SaveMeta | null>(() => loadSaveMeta());
   const [webglError, setWebglError] = useState<string | null>(null);
   const [contextLost, setContextLost] = useState(false);
@@ -306,12 +316,10 @@ export default function App() {
         setStarted(true);
         sync();
       } else {
-        clearSave();
-        setSaveMeta(null);
-        handleStartGame();
+        setSaveError(true);
       }
     },
-    [S, sync, handleStartGame],
+    [S, sync],
   );
 
   // Keyboard shortcuts
@@ -413,7 +421,7 @@ export default function App() {
   const kept = keptGems(S);
   const cands = candGems(S);
 
-  // Owned count map for 36 recipes
+  // Owned count map for all recipes
   const ownedSpecCount = useMemo(() => {
     const map: Record<string, number> = {};
     for (const g of allGems(S)) {
@@ -439,7 +447,7 @@ export default function App() {
   }, [S, S.cells, S.boardVersion, S.phase, selG, recipeTick]);
   const readyRecipeCount = recipes.filter(r => r.match).length;
   const filteredRecipes = recipes.filter(({ id, match }) =>
-    S.recFilter === 'ready' ? !!match : S.recFilter === 'all' || SPECIALS[id].tier === S.recFilter,
+    S.recFilter === 'aura' ? !!SPECIALS[id].buffAuraR : S.recFilter === 'ready' ? !!match : S.recFilter === 'all' || SPECIALS[id].tier === S.recFilter,
   );
 
   const topTowers = useMemo(() => {
@@ -490,7 +498,7 @@ export default function App() {
 
           <div className="stat-chip">
             <Heart className="w-3.5 h-3.5 text-[#ff6b7a]" />
-            <span className="tabular text-[#ffadb7]">{S.lives}</span>
+            <span className="tabular text-[#ffadb7]">{S.lives}/{lifeCap(S)}</span>
           </div>
 
           <div className="stat-chip">
@@ -594,6 +602,12 @@ export default function App() {
             复位 (C)
           </button>
 
+          <button type="button" className="btn-ui" title="切换战斗特效强度，独立于渲染画质"
+            onClick={()=>{
+              S.effects=S.effects===1 ? .3 : S.effects===.3 ? .65 : 1;
+              try { localStorage.setItem('prism_fx',String(S.effects)); } catch { /* session only */ }
+              sync();
+            }}>特效·{S.effects===1?'全':S.effects===.3?'简':'中'}</button>
           {/* Quality Mode Toggle (High / Medium / Low) */}
           <button
             type="button"
@@ -723,7 +737,7 @@ export default function App() {
                   <span className="text-[#ff94a8]">☠ {activeBoss.name} · {activeBoss.invulnerable > 0 ? '无敌 ' + activeBoss.invulnerable.toFixed(1) + 's'
                     : activeBoss.lastStand ? '决死' : activeBoss.enraged ? '狂暴' : bossSkill(S.wave)}</span>
                   <span className="tabular text-[#ffe0e6]">
-                    {fmtNum(activeBoss.hp)} / {fmtNum(activeBoss.maxHp)}
+                    <strong className="text-base text-[#fff0a9]">{(100*activeBoss.hp/activeBoss.maxHp).toFixed(1)}%</strong> · {fmtNum(activeBoss.hp)}
                   </span>
                 </div>
                 {!!activeBoss.shield && (
@@ -882,6 +896,9 @@ export default function App() {
             {/* Bottom-Left Active Spells Bar */}
             {started && (
               <div className="spells-dock">
+                {(S.field.lord?.level || 0)>=41 && <button type="button" className="spell-btn"
+                  title="全塔增伤 45%，持续 6 秒，冷却 32 秒" disabled={S.phase!=='COMBAT'||S.paused||S.decreeCd>0}
+                  onClick={()=>{castDecree(S);sync()}}>帝令 · {S.decreeT>0 ? '生效 '+Math.ceil(S.decreeT)+'s' : S.decreeCd>0 ? Math.ceil(S.decreeCd)+'s' : '+45% 伤害'}</button>}
                 <button
                   type="button"
                   className="spell-btn"
@@ -1226,7 +1243,12 @@ export default function App() {
                       <div className="text-[10px] leading-snug text-[#b5c2de]">{st.desc}</div>
 
                       <Evolution S={S} sync={sync} g={selG} />
-                      {aura && (
+                      {selG.level && <div className="flex flex-wrap gap-1 text-[10px]">
+                        {milestones.map(([lv,label])=><span key={lv} className={selG.level!>=lv?'text-[#ffe08e]':'text-[#98acc4]'}>Lv.{lv} {label}</span>)}
+                      </div>}
+                      {aura && selG.specId && SPECIALS[selG.specId].sigil ?
+                        <div className="text-[11px] text-[#87e4ce]">{['tree','soul','glass'].includes(SPECIALS[selG.specId].sigil!) ? '全局光环' : '光环 '+aura.r.toFixed(1)+' 格 · 支援 '+selG.beneficiaries+' 座友塔'}</div>
+                       : aura && (
                         <div className="text-[10px] px-2 py-1 rounded bg-[#182738] border border-[#5ce4ff]/40 text-[#9ff4ff]">
                           ✦ 范围 {aura.r.toFixed(1)} 光环：攻速+{Math.round(aura.spd * 100)}% 伤害+
                           {Math.round(aura.dmg * 100)}% 暴击+{Math.round(aura.crit * 100)}%
@@ -1418,17 +1440,18 @@ export default function App() {
 
           {/* Tab Body */}
           <div key={S.activeTab} className="flex-1 overflow-y-auto custom-scroll p-2.5 flex flex-col gap-2">
-            {/* TAB 1: 36-TOWER RECIPE TREE */}
+            {/* TAB 1: 60-TOWER RECIPE TREE */}
             {S.activeTab === 'recipes' && (
               <>
                 <div className="flex flex-wrap gap-1">
                   {[
-                    { id: 'all', label: '全部36' },
+                    { id: 'all', label: '全部'+ALL_SPEC_IDS.length },
                     { id: 'ready', label: `可融合(${readyRecipeCount})` },
-                    { id: 'legendary', label: '传奇20' },
-                    { id: 'mythic', label: '神话10' },
+                    { id: 'legendary', label: '传奇32' },
+                    { id: 'mythic', label: '神话22' },
                     { id: 'eternal', label: '永恒5' },
                     { id: 'immortal', label: '不朽1' },
+                    { id: 'aura', label: '光环' },
                   ].map(f => (
                     <button
                       key={f.id}
@@ -1448,6 +1471,7 @@ export default function App() {
                   ))}
                 </div>
 
+                <FormationPanel S={S} />
                 {filteredRecipes.map(({ id, ready, lamps }) => {
                   const sp = SPECIALS[id];
                   const owned = ownedSpecCount[id] || 0;
@@ -1508,7 +1532,7 @@ export default function App() {
                               sync();
                             }}
                           >
-                            融合
+                            {sp.tier==='immortal' && S.field.lord ? '主塔 +10 级' : '融合'}
                           </button>
                         )}
                       </div>
@@ -1745,7 +1769,7 @@ export default function App() {
                     <button
                       type="button"
                       className="btn-ui flex-col items-start text-left py-1.5"
-                      disabled={S.lives >= ECO.maxLives || S.gold < ECO.healCost(S.tech.healBuys)}
+                      disabled={S.lives >= lifeCap(S) || S.gold < ECO.healCost(S.tech.healBuys)}
                       onClick={() => {
                         buyHealLives(S);
                         sync();
@@ -1897,6 +1921,7 @@ export default function App() {
           </div>
 
           <div className="flex flex-col items-center gap-3">
+            {saveError && <p role="alert" className="text-rose-200">无法安全备份或读取进度，原存档已保留。请检查浏览器存储空间后重试。</p>}
             {saveMeta ? (
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
@@ -1927,7 +1952,7 @@ export default function App() {
               </button>
             )}
             <div className="text-xs text-[#c7d4ef] tracking-wider">
-              23×23 浮空迷宫 · 8 套斜阵蓝图 · 36 座四阶神塔 · 百波无尽自动存档
+              23×23 浮空迷宫 · 8 套斜阵蓝图 · 60 座四阶神塔 · 百波无尽自动存档
             </div>
           </div>
         </div>

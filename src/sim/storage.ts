@@ -1,3 +1,4 @@
+import { consolidate } from './formation';
 import { freezeEndSnapshot } from './combat';
 import { freshReport, readRun, type Run } from './progression';
 import { CELLS, ECO } from '../data/constants';
@@ -19,7 +20,7 @@ export const SAVE_VERSION = 1;
 
 export interface SavedGameSnapshot {
   run?: Run;
-  endSnapshot?: GameState["endSnapshot"];
+  endSnapshot?: GameState['endSnapshot'];
   version: number;
   savedAt: number;
   wave: number;
@@ -41,6 +42,7 @@ export interface SavedGameSnapshot {
   legCount: number;
   mythCount: number;
   eternalCount: number;
+  soulCd?: number;
   immortalCount: number;
   waveRerolls: number;
   directForgeBuys: Record<number, number>;
@@ -72,6 +74,8 @@ export function serializeGameState(S: GameState): SavedGameSnapshot {
     if (cell.type === 'WALL') return { type: 'WALL', c: cell.c };
     const g: GemCell = {
       ...cell,
+      gifts: undefined,
+      beneficiaries: undefined,
       cd: 0,
       recoil: 0,
       dropAnim: 0,
@@ -104,6 +108,7 @@ export function serializeGameState(S: GameState): SavedGameSnapshot {
     legCount: S.legCount,
     mythCount: S.mythCount,
     eternalCount: S.eternalCount,
+    soulCd: S.soulCd,
     immortalCount: S.immortalCount,
     waveRerolls: S.waveRerolls,
     directForgeBuys: { ...S.directForgeBuys },
@@ -129,7 +134,10 @@ export function validateSavePayload(raw: unknown): SavedGameSnapshot | null {
 export function deserializeIntoState(S: GameState, snap: SavedGameSnapshot): boolean {
   if (!validateSavePayload(snap)) return false;
 
-  S.cells = snap.cells.map(cell => (cell ? { ...cell } : null));
+  S.cells = snap.cells.map((cell) => (cell ? { ...cell } : null));
+  consolidate(S);
+  S.soulCd = snap.soulCd || 0;
+  S.decreeCd = S.decreeT = 0;
   S.run = readRun(snap.run);
   S.report = freshReport();
   S.wave = snap.wave;
@@ -191,7 +199,7 @@ export function deserializeIntoState(S: GameState, snap: SavedGameSnapshot): boo
   S.shake = 0;
   S.flashAlpha = 0;
   S.cameraFocusEvent = null;
-  S.endSnapshot = S.phase === 'VICTORY' ? snap.endSnapshot ?? null : null;
+  S.endSnapshot = S.phase === 'VICTORY' ? (snap.endSnapshot ?? null) : null;
   S.spellCd = { overdrive: 0, orbital: 0 };
   S.overdriveT = 0;
 
@@ -253,6 +261,16 @@ export function loadSaveMeta(): SaveMeta | null {
 export function restoreSavedGame(S: GameState): boolean {
   const snap = loadSaveSnapshot();
   if (!snap) return false;
+  if (snap.cells.some((c) => c?.type === 'GEM' && c.specId === 'immortal_sovereign' && !c.level)) {
+    try {
+      const key = SAVE_KEY + '_pre_crown_' + snap.savedAt;
+      const raw = window.localStorage.getItem(SAVE_KEY);
+      if (!raw) return false;
+      if (window.localStorage.getItem(key) !== raw) window.localStorage.setItem(key, raw);
+    } catch {
+      return false;
+    }
+  }
   return deserializeIntoState(S, snap);
 }
 

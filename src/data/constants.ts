@@ -125,17 +125,20 @@ export const ECO = {
 export function fmtNum(n: number): string {
   if (!Number.isFinite(n)) return '∞';
   const a = Math.abs(n);
-  const s = n < 0 ? '-' : '';
-  if (a >= 1e33) return s + (a / 1e33).toFixed(2) + 'Dc';
-  if (a >= 1e30) return s + (a / 1e30).toFixed(2) + 'No';
-  if (a >= 1e27) return s + (a / 1e27).toFixed(2) + 'Oc';
-  if (a >= 1e24) return s + (a / 1e24).toFixed(2) + 'Sp';
-  if (a >= 1e21) return s + (a / 1e21).toFixed(2) + 'Sx';
-  if (a >= 1e18) return s + (a / 1e18).toFixed(2) + 'Qi';
-  if (a >= 1e15) return s + (a / 1e15).toFixed(2) + 'Qa';
-  if (a >= 1e12) return s + (a / 1e12).toFixed(2) + 'T';
-  if (a >= 1e9) return s + (a / 1e9).toFixed(2) + 'B';
-  if (a >= 1e6) return s + (a / 1e6).toFixed(2) + 'M';
-  if (a >= 1e4) return s + (a / 1e4).toFixed(2) + '万';
-  return s + Math.round(a).toLocaleString('en-US');
+  if (a < 10000) return String(Number(n.toPrecision(4)));
+  if (a >= 9.9995e14) {
+    const [mantissa, power] = n.toExponential(2).split('e');
+    return (
+      mantissa +
+      '×10' +
+      String(Number(power))
+        .split('')
+        .map((d) => '⁰¹²³⁴⁵⁶⁷⁸⁹'[+d])
+        .join('')
+    );
+  }
+  const i = Math.floor(Math.log10(Number(a.toPrecision(4))) / 3);
+  if (i === 1) return Number((n / 1e4).toPrecision(4)) + '万';
+  const scaled = Number(n.toPrecision(4)) / 1000 ** i;
+  return scaled.toFixed(Math.abs(scaled) >= 100 ? 1 : 2) + ['', 'K', 'M', 'B', 'T'][i];
 }

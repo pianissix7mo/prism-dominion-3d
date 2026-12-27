@@ -398,7 +398,8 @@ export class BoardPicker3D {
     }
 
     // 2. Selected Cell Frame + Range & Aura Rings
-    const selG = selectedGem(S);
+    const hover=S.cells[S.hoverCell];
+    const selG = hover?.type==='GEM' ? hover : selectedGem(S);
     if (S.selectedCell >= 0) {
       this.selectFrame.visible = true;
       this.selectFrame.position.set(
@@ -406,7 +407,7 @@ export class BoardPicker3D {
         0.072,
         gridToWorldZ(gyOf(S.selectedCell) + 0.5),
       );
-      this.selectMat.color.setHex(selG?.locked ? 0x62f2c8 : 0xffe082);
+      this.selectMat.color.setHex(selectedGem(S)?.locked ? 0x62f2c8 : 0xffe082);
     } else {
       this.selectFrame.visible = false;
     }
@@ -424,7 +425,8 @@ export class BoardPicker3D {
       this.rangeMat.color.set(st.hex);
 
       const aura = towerAuraInfo(selG);
-      if (aura) {
+      const sigil=selG.specId && SPECIALS[selG.specId].sigil;
+      if (aura && !['tree','glass','soul'].includes(sigil || '')) {
         this.auraRing.visible = true;
         this.auraRing.position.set(
           gridToWorldX(gxOf(selG.c) + 0.5),

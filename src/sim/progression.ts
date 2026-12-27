@@ -26,7 +26,7 @@ export function haste(S: GameState, g: GemCell) {
 // At most one volley per simulation tick. Convert only the new speed bonus
 // beyond that limit to hit strength, keeping legacy high-speed builds intact.
 export function overflow(baseRate: number, bonus: number) {
-  return Math.max(1, baseRate * bonus / Math.max(60, baseRate));
+  return Math.max(1, (baseRate * bonus) / Math.max(60, baseRate));
 }
 
 export function freshRun() {
@@ -124,9 +124,26 @@ export function bossSkill(wave: number) {
 
 // Short rolling samples keyed by tower ID retain contributions from fused or sold towers.
 export function freshReport() {
-  return { wave: 0, total: 0, leaked: 0, lost: 0, rows: new Map<number, {
-    tower: GemCell; damage: number; hits: Float64Array; bucket: number;
-  }>() };
+  return {
+    wave: 0,
+    total: 0,
+    leaked: 0,
+    lost: 0,
+    blocked: 0,
+    extraGold: 0,
+    healed: 0,
+    assists: 0,
+    support: new Map<number, number>(),
+    rows: new Map<
+      number,
+      {
+        tower: GemCell;
+        damage: number;
+        hits: Float64Array;
+        bucket: number;
+      }
+    >(),
+  };
 }
 export type Report = ReturnType<typeof freshReport>;
 export function recordDamage(S: GameState, g: GemCell, amount: number) {
@@ -149,8 +166,9 @@ export function damageRows(S: GameState) {
     let recent = 0;
     for (let i = row.bucket; i >= Math.max(0, now - 29); i--) recent += row.hits[i % 30];
     return {
-      g: row.tower, damage: row.damage,
-      share: row.damage / Math.max(1, S.report.total) * 100,
+      g: row.tower,
+      damage: row.damage,
+      share: (row.damage / Math.max(1, S.report.total)) * 100,
       dps: recent / Math.max(0.1, Math.min(3, S.combatTime)),
     };
   });

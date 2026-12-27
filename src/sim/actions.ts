@@ -1,3 +1,4 @@
+import { consolidate, lifeCap } from './formation';
 import { invasion } from './invasion';
 import { freshRun, freshReport, ruleFor } from './progression';
 import { CELLS, ECO, QUAL, WAY_SET, coordLabel, fmtNum, gxOf, gyOf } from '../data/constants';
@@ -122,6 +123,7 @@ export function initGame(S: GameState, diffIdx = S.diff): void {
   S.legCount = 0;
   S.mythCount = 0;
   S.eternalCount = 0;
+  S.soulCd = S.decreeCd = S.decreeT = 0;
   S.immortalCount = 0;
   S.waveRerolls = 0;
   S.directForgeBuys = { 2: 0, 3: 0 };
@@ -578,6 +580,7 @@ export function fuseSpecial(
     S.undoSnap = null;
   }
 
+  const existing = keptGems(S).find((g) => g.specId === sp.id);
   const fused = createGemObj(S, anchor.c, null, 3, {
     path: anchor.path,
     specId: sp.id,
@@ -592,8 +595,12 @@ export function fuseSpecial(
   S.cells[anchor.c] = fused;
   S.selectedCell = anchor.c;
 
-  if (sp.tier === 'immortal') S.immortalCount++;
-  else if (sp.tier === 'eternal') S.eternalCount++;
+  if (sp.tier === 'immortal') {
+    fused.greedBonus = m.gems.reduce((n, g) => n + (g.greedBonus || 0), 0);
+    const lord = consolidate(S, existing)!;
+    S.selectedCell = lord.c;
+    S.immortalCount++;
+  } else if (sp.tier === 'eternal') S.eternalCount++;
   else if (sp.tier === 'mythic') S.mythCount++;
   else S.legCount++;
 
@@ -664,7 +671,7 @@ export function fuseSpecial(
           : 'good';
   pushToast(
     S,
-    `成功融合【${sp.name}】！${sumMvp > 0 ? `（继承 ${sumMvp} 次 MVP）` : ''}`,
+    `成功融合【${sp.name}】${sp.tier === 'immortal' ? ` Lv.${S.field.lord?.level}` : ''}！${sumMvp > 0 ? `（继承 ${sumMvp} 次 MVP）` : ''}`,
     toastKind,
   );
   return true;
@@ -698,7 +705,11 @@ export function starInfuseGem(S: GameState, g: GemCell): boolean {
     big: true,
   });
   refreshAuras(S);
-  pushToast(S, `【${gemStat(S, g).name}】精炼成功（伤害×1.32 攻速+6% 射程+0.18）`, 'good');
+  pushToast(
+    S,
+    `【${gemStat(S, g).name}】精炼成功（${g.star > 32 ? '伤害线性成长' : '伤害×1.32'} 攻速+6% 射程+0.18）`,
+    'good',
+  );
   return true;
 }
 
@@ -925,7 +936,7 @@ export function buyTech(S: GameState, key: 'dmg' | 'spd' | 'crit'): boolean {
 }
 
 export function buyHealLives(S: GameState): boolean {
-  if (S.lives >= ECO.maxLives) {
+  if (S.lives >= lifeCap(S)) {
     pushToast(S, '圣坛耐久已达上限');
     return false;
   }
@@ -937,9 +948,9 @@ export function buyHealLives(S: GameState): boolean {
   }
   S.gold -= cost;
   S.tech.healBuys++;
-  S.lives = Math.min(ECO.maxLives, S.lives + 3);
+  S.lives = Math.min(lifeCap(S), S.lives + 3);
   Sound.upgrade();
-  pushToast(S, `圣坛已修复 +3 点耐久（当前 ${S.lives}/${ECO.maxLives}）`, 'good');
+  pushToast(S, `圣坛已修复 +3 点耐久（当前 ${S.lives}/${lifeCap(S)}）`, 'good');
   return true;
 }
 

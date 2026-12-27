@@ -25,6 +25,7 @@ export class CrystalTowerManager {
   private sharedSatGeo: THREE.OctahedronGeometry;
   private sharedMandalaGeo: THREE.PlaneGeometry;
   private sharedStarGeo: THREE.OctahedronGeometry;
+  private lastEffects = 0;
   private lastBoardVersion = -1;
   private activePointLights = 0;
   private accents = new Map<THREE.BufferGeometry, THREE.InstancedMesh>();
@@ -53,9 +54,9 @@ export class CrystalTowerManager {
       this.group.add(mesh);
       this.accents.set(geo,mesh);
     };
-    this.sharedRingGeos.forEach((geo,i) => batch(geo, i%2 ? mats.ringPlatinum : mats.ringGold,CELLS));
-    batch(this.sharedStarGeo,mats.ringGold,CELLS*6);
-    batch(this.sharedSatGeo,this.satelliteMat,CELLS*6);
+    this.sharedRingGeos.forEach((geo, i) => batch(geo, i % 2 ? mats.ringPlatinum : mats.ringGold, CELLS));
+    batch(this.sharedStarGeo, mats.ringGold, CELLS * 6 + 6);
+    batch(this.sharedSatGeo, this.satelliteMat, CELLS * 6);
   }
 
   private buildCrystalGeometries(): void {
@@ -106,7 +107,7 @@ export class CrystalTowerManager {
   }
 
   private towerSignature(g: GemCell): string {
-    return `${g.c}_${g.specId || g.elem}_${g.q}_${g.star}_${g.cand ? 1 : 0}`;
+    return `${g.level || 0}_${g.c}_${g.specId || g.elem}_${g.q}_${g.star}_${g.cand ? 1 : 0}`;
   }
 
   private createVisual(g: GemCell): TowerVisual {
@@ -190,80 +191,25 @@ export class CrystalTowerManager {
     const satellites: TowerVisual['satellites'] = [];
     const mandalas: TowerVisual['mandalas'] = [];
 
-    if (tier === 'legendary') {
-      const r1 = new THREE.Mesh(this.sharedRingGeos[0], this.mats.ringGold);
-      r1.position.y = baseCrystalY;
-      r1.rotation.x = Math.PI * 0.38;
-      root.add(r1);
-      rings.push({ mesh: r1, sx: 0.3, sy: 1.1, sz: 0.4 });
-    } else if (tier === 'mythic') {
-      const r1 = new THREE.Mesh(this.sharedRingGeos[0], this.mats.ringGold);
-      const r2 = new THREE.Mesh(this.sharedRingGeos[1], this.mats.ringPlatinum);
-      r1.position.y = baseCrystalY;
-      r2.position.y = baseCrystalY;
-      r1.rotation.x = Math.PI * 0.35;
-      r2.rotation.y = Math.PI * 0.35;
-      root.add(r1, r2);
-      rings.push(
-        { mesh: r1, sx: 0.55, sy: 1.25, sz: 0.2 },
-        { mesh: r2, sx: -0.45, sy: -0.95, sz: 0.5 },
-      );
-      for (let i = 0; i < 2; i++) {
-        const sat = new THREE.Mesh(this.sharedSatGeo, coreMat);
-        root.add(sat);
-        satellites.push({
-          mesh: sat,
-          radius: 0.72,
-          height: baseCrystalY + 0.1,
-          speed: 1.8,
-          phase: i * Math.PI,
-        });
+    if ((sp?.buffAuraR && tier !== 'immortal') || g.elem === 'opal') {
+      // A colored compass rose at the foot of the spire, using the satellite batch.
+      for (let i = 0; i < 4; i++) {
+        const a = (i * Math.PI) / 2;
+        const rune = new THREE.Mesh(this.sharedSatGeo, coreMat);
+        rune.position.set(0.39 * Math.cos(a), 0.25, 0.39 * Math.sin(a));
+        rune.scale.set(0.88, 0.32, 0.36);
+        rune.rotation.y = -a;
+        root.add(rune);
       }
-    } else if (tier === 'eternal') {
-      for (let i = 0; i < 3; i++) {
-        const rm = new THREE.Mesh(
-          this.sharedRingGeos[i],
-          i % 2 === 0 ? this.mats.ringGold : this.mats.ringPlatinum,
-        );
-        rm.position.y = baseCrystalY;
-        rm.rotation.set(i * 0.8, i * 1.1, 0);
-        root.add(rm);
-        rings.push({
-          mesh: rm,
-          sx: (i % 2 === 0 ? 1 : -1) * (0.45 + i * 0.2),
-          sy: (i % 2 === 0 ? -1 : 1) * (0.85 + i * 0.15),
-          sz: 0.35,
-        });
-      }
-      for (let i = 0; i < 3; i++) {
-        const sat = new THREE.Mesh(this.sharedSatGeo, coreMat);
-        sat.scale.setScalar(1.2);
-        root.add(sat);
-        satellites.push({
-          mesh: sat,
-          radius: 0.88,
-          height: baseCrystalY + 0.15,
-          speed: 2.0,
-          phase: (i / 3) * Math.PI * 2,
-        });
-      }
-      const mMat = this.mats.createMandalaShader(sp!.ringCol, false);
-      const mand = new THREE.Mesh(this.sharedMandalaGeo, mMat);
-      mand.rotation.x = -Math.PI / 2;
-      mand.scale.setScalar(2.4);
-      mand.position.y = 0.05;
-      root.add(mand);
-      mandalas.push({ mesh: mand, mat: mMat, speed: 1.0 });
-
-      if (this.activePointLights < 4) {
-        const pt = new THREE.PointLight(new THREE.Color(sp!.ringCol), 2.4, 7.0, 1.6);
-        pt.position.y = baseCrystalY + 0.2;
-        root.add(pt);
-        this.activePointLights++;
-      }
+    } else if (tier === 'eternal' || tier === 'mythic') {
+      const band = new THREE.Mesh(this.sharedRingGeos[0], this.mats.ringPlatinum);
+      band.position.y = 0.34;
+      band.rotation.x = Math.PI / 2;
+      band.scale.setScalar(tier === 'eternal' ? 0.91 : 0.72);
+      root.add(band);
     } else if (tier === 'immortal') {
       // Grand Sanctuary Wonder: 4 counter-rotating rings + 6 rainbow satellites + double counter-rotating ground mandalas
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < ((g.level || 1) >= 51 ? 4 : 2); i++) {
         const rm = new THREE.Mesh(
           this.sharedRingGeos[i],
           i % 2 === 0 ? this.mats.ringGold : this.mats.ringPlatinum,
@@ -275,8 +221,17 @@ export class CrystalTowerManager {
           mesh: rm,
           sx: (i % 2 === 0 ? 1 : -1) * (0.55 + i * 0.18),
           sy: (i % 2 === 0 ? -1 : 1) * (1.1 + i * 0.16),
-          sz: (i % 2 === 0 ? 0.3 : -0.4),
+          sz: i % 2 === 0 ? 0.3 : -0.4,
         });
+      }
+      if ((g.level || 1) >= 51) {
+        for (let i = 0; i < 6; i++) {
+          const a = (i * Math.PI) / 3;
+          const spike = new THREE.Mesh(this.sharedStarGeo, this.mats.ringGold);
+          spike.position.set(0.39 * Math.cos(a), baseCrystalY + 1.15, 0.39 * Math.sin(a));
+          spike.scale.set(1, i % 2 ? 2 : 3.5, 1);
+          root.add(spike);
+        }
       }
       const rainbowCols = ['#ffe48a', '#ff7096', '#8ef5ff', '#d49eff', '#7dffb2', '#ffb866'];
       for (let i = 0; i < 6; i++) {
@@ -295,7 +250,7 @@ export class CrystalTowerManager {
       const m1Mat = this.mats.createMandalaShader('#ffe48a', false);
       const m1 = new THREE.Mesh(this.sharedMandalaGeo, m1Mat);
       m1.rotation.x = -Math.PI / 2;
-      m1.scale.setScalar(3.5);
+      m1.scale.setScalar(2.4);
       m1.position.y = 0.06;
       root.add(m1);
       mandalas.push({ mesh: m1, mat: m1Mat, speed: 1.0 });
@@ -303,13 +258,13 @@ export class CrystalTowerManager {
       const m2Mat = this.mats.createMandalaShader('#d49eff', false);
       const m2 = new THREE.Mesh(this.sharedMandalaGeo, m2Mat);
       m2.rotation.x = -Math.PI / 2;
-      m2.scale.setScalar(2.4);
+      m2.scale.setScalar(1.7);
       m2.position.y = 0.08;
       root.add(m2);
       mandalas.push({ mesh: m2, mat: m2Mat, speed: -1.6 });
 
       if (this.activePointLights < 5) {
-        const pt = new THREE.PointLight(0xffe69c, 3.6, 10.5, 1.5);
+        const pt = new THREE.PointLight(0xffe69c, 1.6, 6.5, 1.5);
         pt.position.y = baseCrystalY + 0.3;
         root.add(pt);
         this.activePointLights++;
@@ -408,7 +363,13 @@ export class CrystalTowerManager {
         s.mesh.rotation.y = -a * 2;
       }
       for (const child of vis.root.children) {
+        if (child instanceof THREE.PointLight) child.intensity = 1.6 * S.effects;
         if (!(child instanceof THREE.Mesh) || child.visible) continue;
+        if (
+          S.effects === 0.3 &&
+          (child.geometry === this.sharedStarGeo || (cell.level && child.geometry === this.sharedSatGeo))
+        )
+          continue;
         const batch = this.accents.get(child.geometry);
         if (!batch) continue;
         child.updateMatrix();
@@ -419,6 +380,7 @@ export class CrystalTowerManager {
         batch.count++;
       }
       for (const m of vis.mandalas) {
+        m.mesh.visible = S.effects > 0.3;
         m.mat.uniforms.uTime.value = time * m.speed;
       }
     }
@@ -428,8 +390,10 @@ export class CrystalTowerManager {
       batch.instanceMatrix.clearUpdateRanges();
       batch.instanceMatrix.addUpdateRange(0,batch.count*16);
       batch.instanceMatrix.needsUpdate = true;
-      if (batch.instanceColor && needSync) batch.instanceColor.needsUpdate = true;
+      if (batch.instanceColor && (needSync || this.lastEffects !== S.effects))
+        batch.instanceColor.needsUpdate = true;
     }
+    this.lastEffects = S.effects;
     if (needSync) {
       this.toRemove.length = 0;
       for (const id of this.visuals.keys()) {

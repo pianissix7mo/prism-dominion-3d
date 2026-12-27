@@ -50,7 +50,7 @@ export const BASE_WAVES: WaveSpec[] = [
 export function endlessScale(num: number): number {
   let s = 1;
   for (let i = 1; i <= num - 20; i++) {
-    s *= i <= 20 ? 1.31 : i <= 50 ? 1.36 : 1.42;
+    s *= i <= 20 ? 1.31 : i <= 50 ? 1.36 : i <= 130 ? 1.42 : 1.38;
   }
   return s;
 }
@@ -98,7 +98,7 @@ export function getWaveSpec(num: number): WaveSpec {
     count: isBoss ? 12 : Math.min(36, 20 + Math.floor(k * 0.6)),
     hp: Math.round(3400 * scale * (isFly ? 0.65 : kind === 'fast' ? 0.72 : 1)),
     armor: Math.round((isArmor ? 42 : 20) + k * 4.5),
-    speed: +((kind === 'fast' ? 3.2 : isFly ? 2.15 : isArmor ? 1.55 : 1.98) * spdMul).toFixed(2),
+    speed: +((kind === 'fast' ? 3.2 : isFly ? 2.15 * (1 - .1 * Math.min(1,Math.max(0,(num-140)/40))) : isArmor ? 1.55 : 1.98) * spdMul).toFixed(2),
     bounty: Math.round(14 * Math.pow(1.11, k)),
     gap: Math.max(0.26, (kind === 'fast' ? 0.36 : 0.5) - Math.min(0.14, k * 0.002)),
     fly: isFly,

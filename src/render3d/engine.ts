@@ -667,6 +667,7 @@ export class PrismEngine {
     this.renderer.info.reset();
     // 5. Render 3D scene (Composer Bloom on GPU High, direct render on Medium/Low/Software GL)
     if (this.composer && this.quality === 'high' && !this.isSoftwareGl) {
+      if (this.bloomPass) this.bloomPass.strength=.21*S.effects;
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);

@@ -36,7 +36,7 @@ export function fractionRate(e: EnemyUnit) {
 
 export function controlled(e: EnemyUnit) {
   if (e.resolve >= 1) return;
-  e.resolve += e.isBoss ? 0.55 : 0.34;
+  e.resolve += (e.isBoss ? 0.55 : 0.34) * (e.controlScale ?? 1);
   if (e.resolve >= 1) {
     e.resolve = 1;
     e.unstoppable = e.isBoss ? 5 : 2.5;

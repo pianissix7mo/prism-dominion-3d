@@ -77,12 +77,12 @@ test('All 8 blueprints (including 5 diagonal arrays) are valid, exceed 200 steps
   assert.ok(BLUEPRINTS.diag_blade.targetSteps > 300);
 });
 
-test('All 36 special towers exist across 4 tiers and 4 Eternals fuse into Immortal Sovereign', () => {
-  assert.equal(LEGEND_IDS.length, 20);
-  assert.equal(MYTHIC_IDS.length, 10);
+test('All 60 special towers exist across 4 tiers and 4 Eternals fuse into Immortal Sovereign', () => {
+  assert.equal(LEGEND_IDS.length, 32);
+  assert.equal(MYTHIC_IDS.length, 22);
   assert.equal(ETERNAL_IDS.length, 5);
   assert.equal(IMMORTAL_IDS.length, 1);
-  assert.equal(ALL_SPEC_IDS.length, 36);
+  assert.equal(ALL_SPEC_IDS.length, 60);
 
   const S = createInitialState(42);
   initGame(S, 1);
@@ -117,14 +117,14 @@ test('All 36 special towers exist across 4 tiers and 4 Eternals fuse into Immort
   );
 });
 
-test('Economy formatting (万/M/B/T/Qa/Qi) and 100-level miner efficiency + endless W100 wave scaling', () => {
+test('Economy formatting (万/M/B/T/scientific) and 100-level miner efficiency + endless W100 wave scaling', () => {
   assert.equal(fmtNum(950), '950');
   assert.equal(fmtNum(15_400), '1.54万');
   assert.equal(fmtNum(2_350_000), '2.35M');
   assert.equal(fmtNum(4.2e9), '4.20B');
   assert.equal(fmtNum(7.8e12), '7.80T');
-  assert.equal(fmtNum(1.25e15), '1.25Qa');
-  assert.equal(fmtNum(3.5e18), '3.50Qi');
+  assert.equal(fmtNum(1.25e15), '1.25×10¹⁵');
+  assert.equal(fmtNum(3.5e18), '3.50×10¹⁸');
 
   assert.ok(ECO.minerYield(100) > 1e5, 'Lv.100 miner yield must scale massively for endless waves');
   const w100 = getWaveSpec(100);

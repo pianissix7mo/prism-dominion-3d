@@ -1,3 +1,4 @@
+import { collect, crownPower, formation, grant, nearby, stack, starPower, type Gifts } from './formation';
 import type { Trait } from './invasion';
 import { freshRun, freshReport, ruleFor, haste, overflow, type Run, type Report, type Path } from './progression';
 import { CELLS, ECO, QUAL, WAY_SET, AIR_SEG, gxOf, gyOf } from '../data/constants';
@@ -15,6 +16,9 @@ export interface WallCell {
 }
 
 export interface GemCell {
+  level?: number;
+  gifts?: Gifts;
+  beneficiaries?: number;
   path?: Path;
   type: 'GEM';
   id: number;
@@ -97,6 +101,7 @@ export interface MirrorMark {
 }
 
 export interface EnemyUnit {
+  controlScale?: number;
   age: number;
   resolve: number;
   unstoppable: number;
@@ -318,6 +323,11 @@ export interface CameraFocusEvent {
 }
 
 export interface GameState {
+  field: ReturnType<typeof formation>;
+  soulCd: number;
+  decreeCd: number;
+  decreeT: number;
+  effects: number;
   run: Run;
   report: Report;
   rnd: () => number;
@@ -443,6 +453,11 @@ export function createInitialState(seed = 1): GameState {
     legCount: 0,
     mythCount: 0,
     eternalCount: 0,
+    field: formation(),
+    soulCd: 0,
+    decreeCd: 0,
+    decreeT: 0,
+    effects: 0.65,
     immortalCount: 0,
     waveRerolls: 0,
     directForgeBuys: { 2: 0, 3: 0 },
@@ -641,23 +656,52 @@ export function refreshAuras(S: GameState): void {
     g.auraCritDmg = 0;
     g.auraSources = 0;
   }
-  const emitters: { g: GemCell; info: AuraInfo; x: number; y: number }[] = [];
+  collect(S, kept);
+  const emitters: { g: GemCell; info: AuraInfo }[] = [];
   for (const g of kept) {
     const info = towerAuraInfo(g);
-    if (info) emitters.push({ g, info, x: gxOf(g.c) + 0.5, y: gyOf(g.c) + 0.5 });
+    if (info) emitters.push({ g, info });
   }
   for (const t of kept) {
-    const tx = gxOf(t.c) + 0.5;
-    const ty = gyOf(t.c) + 0.5;
-    for (const em of emitters) {
-      if (em.g.id === t.id) continue;
-      if (Math.hypot(tx - em.x, ty - em.y) <= em.info.r + 0.1) {
-        t.auraSpd = Math.max(t.auraSpd, em.info.spd);
-        t.auraDmg = Math.max(t.auraDmg, em.info.dmg);
-        t.auraCrit = Math.max(t.auraCrit, em.info.crit);
-        t.auraCritDmg = Math.max(t.auraCritDmg, em.info.critDmg);
-        t.auraSources++;
-      }
+    const providers = new Set<GemCell>();
+    const buffs: typeof emitters = [];
+    const lord = S.field.lord;
+    for (const source of emitters) {
+      const { g, info } = source;
+      if (!nearby(t, g, info.r)) continue;
+      const key = g.specId && SPECIALS[g.specId].sigil;
+      if (key) {
+        if (!['tree', 'glass', 'soul'].includes(key) && grant(t, g, key)) providers.add(g);
+      } else if (t !== g) buffs.push(source);
+    }
+    // Match credit to the three actual providers of each stat. A fourth aura
+    // must not count toward the support report just because it is nearby.
+    const stat = (key: 'spd' | 'dmg' | 'crit' | 'critDmg') => {
+      const best = buffs
+        .filter((b) => b.info[key] > 0)
+        .sort((a, b) => b.info[key] - a.info[key])
+        .slice(0, 3);
+      for (const b of best) providers.add(b.g);
+      return stack(best.map((b) => b.info[key]));
+    };
+    t.auraSpd = stat('spd');
+    t.auraDmg = stat('dmg');
+    t.auraCrit = stat('crit');
+    t.auraCritDmg = stat('critDmg');
+    if (lord && lord !== t && lord.level! >= 31 && nearby(t, lord, 8)) {
+      t.auraDmg += 0.18;
+      providers.add(lord);
+    }
+    t.auraSources = providers.size;
+    for (const g of providers) g.beneficiaries!++;
+    if (providers.size)
+      S.field.providers.set(
+        t.id,
+        Array.from(providers, (g) => g.id),
+      );
+    if (t.gifts?.prism) {
+      const types = new Set(kept.filter((g) => nearby(g, t, 5)).map((g) => g.specId || g.elem));
+      t.auraDmg += 0.03 * Math.min(8, types.size) * t.gifts.prism;
     }
   }
 }
@@ -715,13 +759,29 @@ export interface ComputedGemStat {
 
 export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
   const ranks = S.run.ranks;
-  const starDmg = Math.pow(1.32, g.star || 0) * Math.pow(1.12, ranks.power) * (g.path === 'sun' ? 1.35 : 1);
+  const starDmg =
+    starPower(g.star || 0) *
+    crownPower(g) *
+    (S.field.types >= 5 ? 1.12 : 1) *
+    (S.decreeT > 0 ? 1.45 : 1) *
+    ((S.field.counts.ruby || 0) >= 3 &&
+    (g.elem === 'ruby' || (g.specId && (SPECIALS[g.specId].burnDps || SPECIALS[g.specId].sigil === 'lava')))
+      ? 1.4
+      : 1) *
+    Math.pow(1.12, ranks.power) *
+    (g.path === 'sun' ? 1.35 : 1);
   const speedBonus = haste(S, g);
   const starSpd = (1 + 0.06 * (g.star || 0)) * speedBonus;
-  const starRng = 0.18 * (g.star || 0) + ranks.reach * 0.2 + (g.path === 'sky' ? 1.2 : 0) + ruleFor(S).range;
+  const starRng =
+    (g.gifts?.compass || 0) +
+    (S.field.types === 10 ? 1 : 0) +
+    0.18 * (g.star || 0) +
+    ranks.reach * 0.2 +
+    (g.path === 'sky' ? 1.2 : 0) +
+    ruleFor(S).range;
   const mvpM = 1 + 0.1 * (g.mvp || 0);
   const auraDmgM = 1 + (g.auraDmg || 0);
-  const auraSpdM = 1 + (g.auraSpd || 0);
+  const auraSpdM = 1 + (S.field.types === 10 ? 0.2 : 0) + (g.auraSpd || 0);
   const auraCritAdd = g.auraCrit || 0;
   const auraCritDmgAdd = g.auraCritDmg || 0;
   const techDmg = (1 + S.tech.dmg * 0.12) * Math.pow(1.14, S.tech.dmg);
@@ -749,6 +809,7 @@ export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
       dps +=
         sp.drones *
         sp.droneDmg *
+        ((g.level || 1) >= 21 ? 1.6 : 1) *
         m *
         (sp.droneRate * starSpd * techSpd * auraSpdM) *
         (1 + critC * (critX - 1) * 0.5);
@@ -777,7 +838,7 @@ export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
     if (g.greedBonus > 0) extraDesc += `（贪婪 +${Math.round(g.greedBonus)} 基础伤）`;
     if (sp.treasuryPct) extraDesc += `（金库增伤 +${Math.round((treasM - 1) * 100)}%）`;
     return {
-      name: sp.name + (g.star ? ` ★${g.star}` : ''),
+      name: sp.name + (g.level ? ` Lv.${g.level}` : '') + (g.star ? ` ★${g.star}` : ''),
       tier: sp.tier,
       tierName,
       dmg,
@@ -948,6 +1009,10 @@ export function interestPreview(S: GameState): number {
 export function towerWaveGoldBonus(S: GameState): number {
   let g = 0;
   for (const t of keptGems(S)) {
+    if (t.specId === 'order_idol') {
+      const w = getWaveSpec(S.wave);
+      g += Math.round(0.3 * (w.bounty * w.count + (w.boss?.bounty || 0) * (w.bossCount || 1)));
+    }
     if (t.specId && SPECIALS[t.specId].waveGold) g += SPECIALS[t.specId].waveGold!;
   }
   return g;
@@ -971,7 +1036,9 @@ export function evaluateThreat(S: GameState): { label: string; color: string; ra
   const aMult = (a: number) => (a >= 0 ? 20 / (20 + a) : 1 - a * 0.03);
   let ehp = (w.count * w.hp * diffM * riskM) / aMult(w.armor + rule.armor);
   if (w.boss) {
-    ehp += ((w.bossCount || 1) * w.boss.hp * diffM * riskM) * 1.2 / (aMult(w.boss.armor + rule.armor) * (1 + S.run.ranks.hunter * 0.25));
+    ehp +=
+      ((w.bossCount || 1) * w.boss.hp * diffM * riskM * 1.2) /
+      (aMult(w.boss.armor + rule.armor) * (1 + S.run.ranks.hunter * 0.25));
   }
   const pathLen = w.fly ? AIR_SEG.len : S.route ? S.route.steps : 74;
   const reqDps = ehp / Math.max(14, pathLen / (w.speed * rule.speed) + w.count * w.gap * 0.55);
@@ -993,19 +1060,24 @@ export function evaluateThreat(S: GameState): { label: string; color: string; ra
 
 // VFX Queue Spawners (throttled cleanly for 5x speed stability)
 export function spawnRing(S: GameState, x: number, y: number, col: string, maxR: number, dur = 0.35): void {
-  const cap = S.speed >= 5 ? 18 : 30;
+  const cap = S.effects * (S.speed >= 5 ? 18 : 30);
+  maxR *= 0.5 + 0.5 * S.effects;
+  const last = S.rings.at(-1);
+  if (last && last.maxLife - last.life < 0.08 && Math.abs(last.x - x) + Math.abs(last.y - y) < 0.35) return;
   if (S.rings.length < cap) S.rings.push({ x, y, col, maxR, life: dur, maxLife: dur });
 }
 
 export function spawnPillar(S: GameState, x: number, y: number, col: string, width = 1.0, dur = 0.55): void {
   const last = S.pillars.at(-1);
-  if (last && last.maxLife - last.life < .12 && Math.abs(last.x-x)+Math.abs(last.y-y) < 1) return;
-  const cap = S.speed >= 5 ? 8 : 14;
+  if (last && last.maxLife - last.life < 0.12 && Math.abs(last.x - x) + Math.abs(last.y - y) < 1) return;
+  const cap = S.effects * (S.speed >= 5 ? 8 : 14);
+  width *= S.effects;
   if (S.pillars.length < cap) S.pillars.push({ x, y, col, width, life: dur, maxLife: dur });
 }
 
 export function spawnRune(S: GameState, x: number, y: number, r: number, col: string, dur = 1.0): void {
-  if (S.runes.length < 16) S.runes.push({ x, y, r, col, life: dur, maxLife: dur });
+  r *= S.effects;
+  if (S.runes.length < 8 * S.effects) S.runes.push({ x, y, r, col, life: dur, maxLife: dur });
 }
 
 export function addDecal(S: GameState, x: number, y: number, r: number, kind: DecalVfx['kind']): void {
@@ -1013,28 +1085,47 @@ export function addDecal(S: GameState, x: number, y: number, r: number, kind: De
   S.decals.push({ x, y, r, kind, life: 5.5, maxLife: 5.5 });
 }
 
+// Keep cosmetic particle density out of combat's random stream.
+let particleSeed = 2191;
+function particleRandom() {
+  particleSeed = (Math.imul(particleSeed, 1664525) + 1013904223) >>> 0;
+  return particleSeed / 4294967296;
+}
+
 export function spawnShards(S: GameState, x: number, y: number, z: number, col: string, count: number): void {
-  const cap = S.speed >= 5 ? 120 : 220;
+  const cap = S.effects * (S.speed >= 5 ? 120 : 220);
   const effCount = S.speed >= 5 ? Math.max(1, Math.ceil(count * 0.55)) : count;
   for (let i = 0; i < effCount && S.shards.length < cap; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const sp = 1.2 + Math.random() * 2.9;
+    const a = particleRandom() * Math.PI * 2;
+    const sp = 1.2 + particleRandom() * 2.9;
     S.shards.push({
       x,
       y,
       z,
       vx: Math.cos(a) * sp,
       vy: Math.sin(a) * sp,
-      vz: 1.6 + Math.random() * 2.7,
+      vz: 1.6 + particleRandom() * 2.7,
       col,
-      size: 1.8 + Math.random() * 2.4,
-      life: 0.38 + Math.random() * 0.3,
+      size: 1.8 + particleRandom() * 2.4,
+      life: 0.38 + particleRandom() * 0.3,
       maxLife: 0.68,
     });
   }
 }
 
 export function spawnBeam(S: GameState, b: BeamVfx): void {
-  const cap = S.speed >= 5 ? 48 : 90;
+  const cap = S.effects * (S.speed >= 5 ? 48 : 90);
+  b.w *= 0.4 + 0.6 * S.effects;
+  for (let i = S.beams.length - 1; i >= Math.max(0, S.beams.length - 12); i--) {
+    const prev = S.beams[i];
+    if (
+      prev.maxLife - prev.life < 0.1 &&
+      Math.abs(prev.x1 - b.x1) + Math.abs(prev.y1 - b.y1) < 0.35 &&
+      Math.abs(prev.x2 - b.x2) + Math.abs(prev.y2 - b.y2) < 0.45
+    ) {
+      prev.life = prev.maxLife;
+      return;
+    }
+  }
   if (S.beams.length < cap) S.beams.push(b);
 }

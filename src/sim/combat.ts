@@ -1,3 +1,4 @@
+import { lifeCap } from './formation';
 import { concealed, controlled, fractionRate, warded } from './invasion';
 import { bossSkill, haste, overflow, invest, offerBlessings, recordDamage } from './progression';
 import { AIR_SEG, CELLS, ECO, N, WAY, fmtNum, gxOf, gyOf } from '../data/constants';
@@ -119,6 +120,7 @@ export function execMult(e: EnemyUnit, scale: number): number {
 export function spawnEnemy(S: GameState, spec: SpawnSpec): void {
   S.enemies.push({
     id: S.nextId++,
+    controlScale: (S.field.counts.sapphire || 0) >= 5 ? 0.8 : 1,
     trait: spec.trait,
     age: 0, resolve: 0, unstoppable: 0, reflectCd: 0,
     titan: spec.isBoss && S.endless && S.wave % 25 === 0,
@@ -128,7 +130,7 @@ export function spawnEnemy(S: GameState, spec: SpawnSpec): void {
     name: spec.name,
     x: WAY[0].x + 0.5,
     y: WAY[0].y + 0.5,
-    shield: spec.isBoss ? Math.ceil(spec.hp * 0.10) : 0,
+    shield: spec.isBoss ? Math.ceil(spec.hp * 0.1) : 0,
     hp: spec.hp,
     maxHp: spec.hp,
     armor: spec.armor,
@@ -169,7 +171,8 @@ export function spawnEnemy(S: GameState, spec: SpawnSpec): void {
   });
 }
 
-export function addSlow(e: EnemyUnit, v: number, d: number): void {
+export function addSlow(e: EnemyUnit, v: number, d: number, source?: GemCell | null): void {
+  d *= 1 + 0.4 * (source?.gifts?.ice || 0);
   if (e.unstoppable > 0) return;
   if (e.slowT <= 0) controlled(e);
   if (e.unstoppable > 0) return;
@@ -347,7 +350,16 @@ function spawnGuards(S: GameState, boss: EnemyUnit) {
 export function killEnemy(S: GameState, e: EnemyUnit, tower: GemCell | null): void {
   e.dead = true;
   const bonusGold = e.midasT > 0 ? Math.max(1, Math.round(e.bounty * e.midasMult)) : 0;
-  const totalGold = e.bounty + bonusGold;
+  const bonus = Math.round(e.bounty * 0.3 * (tower?.gifts?.idol || 0));
+  S.report.extraGold += bonus;
+  const totalGold = e.bounty + bonusGold + bonus;
+  if ((S.field.counts.emerald || 0) >= 3 && e.poisons.length) {
+    const poison = e.poisons.reduce((a, b) => (a.dps > b.dps ? a : b));
+    forEachEnemyInRadius(S, e.x, e.y, 2.4, (t) => {
+      if (t.poisons.length < 3 && poison.t > 0)
+        t.poisons.push({ ...poison, dps: poison.dps * 0.55, t: Math.min(2, poison.t) });
+    });
+  }
   S.gold += totalGold;
   S.earnedGold += totalGold;
   S.totalKills++;
@@ -410,8 +422,15 @@ export function applyDamage(
     execBoss?: number;
   } = {},
 ): number {
-  if (!e || e.dead || e.invulnerable > 0 || (opts.pure && warded(e))) return 0;
+  if (!e || e.dead || e.invulnerable > 0) return 0;
+  const gifts = tower?.gifts;
   let d = raw;
+  if (opts.pure && warded(e)) {
+    if (!gifts?.eye) return 0;
+    d *= 0.5 * gifts.eye;
+  }
+  if (gifts?.abyss && (e.trait || e.isBoss)) d *= 1 + 0.25 * gifts.abyss;
+  if (gifts?.lava && !opts.fractional) addShred(S, e, 12 * gifts.lava, 4);
   if (!opts.pure) d *= armorFactor(e.armor - (e.shredT > 0 ? e.shred : 0));
   if (e.ampT > 0) d *= 1 + e.amp;
   d = Math.max(1, d);
@@ -456,6 +475,11 @@ export function applyDamage(
   e.hitFlash = Math.max(e.hitFlash, opts.fractional ? 0.25 : 0.62);
   S.totalDmg += dealt;
   if (tower) {
+    const sources = S.field.providers.get(tower.id);
+    if (sources && dealt > 0) {
+      S.report.assists++;
+      for (const id of sources) S.report.support.set(id, (S.report.support.get(id) || 0) + 1);
+    }
     recordDamage(S, tower, dealt);
     tower.dmg += dealt;
     tower.waveDmg = (tower.waveDmg || 0) + dealt;
@@ -539,7 +563,7 @@ function doRicochet(
   const hitCount = new Map<number, number>([[cur.id, 1]]);
   const applyHit = (e: EnemyUnit, d: number, first: boolean) => {
     if (cfg.lunarCrit) addLunar(e, cfg.lunarCrit, 4.5);
-    if (cfg.slow) addSlow(e, cfg.slow, 2.2);
+    if (cfg.slow) addSlow(e, cfg.slow, 2.2, g);
     if (cfg.shred) addShred(S, e, cfg.shred, 5.0);
     if (cfg.midasMult) addMidas(S, e, cfg.midasMult, 6.0, cfg.bossCoin || 0);
     const isCrit = Math.random() < Math.min(0.99, st.critC + (e.lunarT > 0 ? e.lunarCrit : 0));
@@ -610,11 +634,11 @@ function acquireTargets(S: GameState, g: GemCell, range: number, maxN = 1): Enem
   const gx = gxOf(g.c) + 0.5;
   const gy = gyOf(g.c) + 0.5;
   const rad = range + 0.15;
-  if (maxN === 1) {
+  if (maxN === 1 && g.specId !== 'order_storm') {
     let best: EnemyUnit | null = null;
     let bestMetric = g.mode === 'strong' ? -1 : 1e9;
     forEachEnemyInRadius(S, gx, gy, rad, (e, d2) => {
-      if (concealed(e) || e.invulnerable > 0) return;
+      if ((concealed(e) && !g.gifts?.eye) || e.invulnerable > 0) return;
       if (g.mode === 'strong') {
         if (e.hp > bestMetric) {
           bestMetric = e.hp;
@@ -633,8 +657,8 @@ function acquireTargets(S: GameState, g: GemCell, range: number, maxN = 1): Enem
     return best ? [best] : [];
   }
   const list: EnemyUnit[] = [];
-  forEachEnemyInRadius(S, gx, gy, rad, e => {
-    if (!concealed(e) && e.invulnerable <= 0) list.push(e);
+  forEachEnemyInRadius(S, gx, gy, rad, (e) => {
+    if ((!concealed(e) || g.gifts?.eye) && e.invulnerable <= 0) list.push(e);
   });
   if (!list.length) return [];
   if (g.mode === 'strong') list.sort((a, b) => b.hp - a.hp);
@@ -645,31 +669,39 @@ function acquireTargets(S: GameState, g: GemCell, range: number, maxN = 1): Enem
       return da - db;
     });
   } else list.sort((a, b) => a.left - b.left);
+  if (g.specId === 'order_storm') list.sort((a, b) => Number(b.fly) - Number(a.fly));
   return list.slice(0, maxN);
 }
 
 function stepDrones(S: GameState, dt: number): void {
+  if (!S.drones.length) return;
+  let previous: GemCell | undefined;
+  let st!: ReturnType<typeof gemStat>;
+  const list: EnemyUnit[] = [];
   const keptMap = new Map<number, GemCell>();
   for (const g of keptGems(S)) keptMap.set(g.id, g);
   for (const d of S.drones) {
     const owner = keptMap.get(d.ownerId);
     if (!owner || !owner.specId) continue;
     const sp = SPECIALS[owner.specId];
-    const st = gemStat(S, owner);
+
     const ox = gxOf(owner.c) + 0.5;
     const oy = gyOf(owner.c) + 0.5;
     if (d.cd > 0) d.cd -= dt;
     let target: EnemyUnit | null = null;
-    if (S.phase === 'COMBAT' && S.enemies.length) {
-      const list: EnemyUnit[] = [];
-      forEachEnemyInRadius(S, ox, oy, st.range + 0.5, e => {
-        if (!concealed(e) && e.invulnerable <= 0) list.push(e);
-      });
-      if (list.length) {
+    // Drones from one carrier share target acquisition and computed stats per tick.
+    if (previous !== owner || list.some((e) => e.dead || e.invulnerable > 0)) {
+      previous = owner;
+      st = gemStat(S, owner);
+      list.length = 0;
+      if (S.phase === 'COMBAT' && S.enemies.length) {
+        forEachEnemyInRadius(S, ox, oy, st.range + 0.5, (e) => {
+          if ((!concealed(e) || owner.gifts?.eye) && e.invulnerable <= 0) list.push(e);
+        });
         list.sort((a, b) => a.left - b.left);
-        target = list[d.idx % Math.min(list.length, 4)] || list[0];
       }
     }
+    if (list.length) target = list[d.idx % Math.min(list.length, 4)];
     let gx: number;
     let gy: number;
     if (target) {
@@ -702,13 +734,15 @@ function stepDrones(S: GameState, dt: number): void {
         (sp.droneRate || 2.5) *
         (1 + 0.06 * (owner.star || 0)) *
         (1 + S.tech.spd * 0.08) *
-        (1 + (owner.auraSpd || 0)) *
+        (1 + (owner.auraSpd || 0) + (S.field.types === 10 ? 0.2 : 0)) *
         (S.overdriveT > 0 ? 1.45 : 1);
       const bonus = haste(S, owner);
       const interval = 1 / (droneSpd * bonus);
       d.cd = interval >= dt ? Math.max(0, d.cd + interval) : interval;
       const dmg =
-        (sp.droneDmg || 50) * overflow(droneSpd, bonus) *
+        (sp.droneDmg || 50) *
+        ((owner.level || 1) >= 21 ? 1.6 : 1) *
+        overflow(droneSpd, bonus) *
         st.m *
         (target.fly ? sp.airBonus || 1 : 1) *
         execMult(target, sp.execScale ? sp.execScale * 0.4 : 0);
@@ -740,11 +774,67 @@ function stepDrones(S: GameState, dt: number): void {
   }
 }
 
+export function castDecree(S: GameState) {
+  if (S.phase !== 'COMBAT' || S.paused || (S.field.lord?.level || 0) < 41 || S.decreeCd > 0) return false;
+  S.decreeT = 6;
+  S.decreeCd = 32;
+  pushToast(S, '帝令 · 全塔伤害提升 45%，持续 6 秒', 'immortal');
+  return true;
+}
+
+// One auxiliary volley per attack. Secondary hits never recursively trigger a volley.
+function auxiliaryVolley(S: GameState, g: GemCell, p: EnemyUnit, base: number) {
+  const a = g.gifts;
+  if (a?.cup) {
+    const splash = base * 0.28 * a.cup;
+    forEachEnemyInRadius(S, p.x, p.y, 1.6, (e) => {
+      if (e !== p) applyDamage(S, e, splash, g, { silent: true });
+    });
+  }
+  const lightning = !!a?.storm && Math.random() < 0.22 * a.storm;
+  const violet = (S.field.counts.amethyst || 0) >= 4;
+  const compass = a?.compass || 0;
+  const jumps = Math.ceil(compass) + (lightning ? 3 : 0) + (violet ? 1 : 0);
+  if (!jumps) return;
+  const seen = new Set([p.id]);
+  let last = p;
+  for (let i = 0; i < jumps; i++) {
+    const next = findNearestUnvisited(S, last.x, last.y, 4, seen);
+    if (!next) break;
+    seen.add(next.id);
+    spawnBeam(S, {
+      x1: last.x,
+      y1: last.y,
+      z1: 0.6,
+      x2: next.x,
+      y2: next.y,
+      z2: 0.6,
+      col: '#80bcff',
+      core: '#fff',
+      w: 1.3,
+      life: 0.11,
+      maxLife: 0.11,
+      jagged: true,
+    });
+    const weight = i === 1 && compass > 1 ? compass - 1 : 1;
+    applyDamage(S, next, base * 0.45 * 0.86 ** i * weight, g, { silent: true });
+    last = next;
+  }
+}
+
 export function fireTower(S: GameState, g: GemCell): boolean {
   const st = gemStat(S, g);
   const gx = gxOf(g.c) + 0.5;
   const gy = gyOf(g.c) + 0.5;
   const gz = g.specId ? 1.15 : 0.45 + g.q * 0.16;
+  const canAssist = g.gifts?.cup || g.gifts?.compass || g.gifts?.storm || (S.field.counts.amethyst || 0) >= 4;
+  const focus = canAssist ? acquireTargets(S, g, st.range, 1)[0] : undefined;
+  const fired = shoot(S, g, st, gx, gy, gz);
+  if (fired && focus) auxiliaryVolley(S, g, focus, st.dmg);
+  return fired;
+}
+
+function shoot(S: GameState, g: GemCell, st: ReturnType<typeof gemStat>, gx: number, gy: number, gz: number) {
   const rollCrit = (t: EnemyUnit | null) => {
     const c = Math.min(0.99, st.critC + (t && t.lunarT > 0 ? t.lunarCrit : 0));
     const isCrit = Math.random() < c;
@@ -755,9 +845,75 @@ export function fireTower(S: GameState, g: GemCell): boolean {
     const sp = SPECIALS[g.specId];
     g.shotsFired = (g.shotsFired || 0) + 1;
 
+    if (sp.sigil) {
+      const hits = acquireTargets(S, g, st.range, sp.multi);
+      if (!hits.length) return false;
+      g.recoil = 1;
+      for (const t of hits) {
+        let { dmg, isCrit } = rollCrit(t);
+        if (sp.tier === 'mythic') {
+          switch (sp.sigil) {
+            case 'ice':
+              addSlow(t, 0.5, 2, g);
+              break;
+            case 'eye':
+              if (t.isBoss || t.trait) dmg *= 2;
+              break;
+            case 'lava':
+              if (t.burnDps <= st.dmg || t.burnT <= 0) {
+                t.burnDps = st.dmg;
+                t.burnTower = g;
+                t.burnT = 3;
+              }
+              break;
+            case 'glass':
+              addKnockback(t, 1.2);
+              break;
+            case 'abyss': {
+              dmg += (Math.min(t.shield || 0, dmg * 3) * 2) / 3;
+              applyDamage(S, t, t.hp * 0.02, g, { pure: true, fractional: true, silent: true });
+              break;
+            }
+            case 'prism':
+              addAmp(t, 0.35, 3);
+              break;
+            case 'storm':
+              if (t.fly) dmg *= 4;
+              break;
+            case 'soul':
+              addStun(t, 0.8);
+              break;
+          }
+        }
+        spawnBeam(S, {
+          x1: gx,
+          y1: gy,
+          z1: gz,
+          x2: t.x,
+          y2: t.y,
+          z2: t.fly ? 1.65 : 0.45,
+          col: sp.hex,
+          core: sp.hi,
+          w: 1.6,
+          life: 0.13,
+          maxLife: 0.13,
+        });
+        applyDamage(S, t, dmg, g, { isCrit });
+        // A modest, budgeted siege hit keeps support upgrades useful in deep endless.
+        if (S.endless && sp.tier === 'mythic' && !t.dead && sp.sigil !== 'abyss') {
+          applyDamage(S, t, t.hp * (t.isBoss ? 0.001 : 0.004), g, {
+            pure: true,
+            fractional: true,
+            silent: true,
+          });
+        }
+      }
+      return true;
+    }
+
     // === TIER 4 IMMORTAL GOD CANNON ===
     if (sp.id === 'immortal_sovereign') {
-      const targets = acquireTargets(S, g, st.range, 1);
+      const targets = acquireTargets(S, g, st.range, (g.level || 1) >= 11 ? 2 : 1);
       if (!targets.length) return false;
       const p = targets[0];
       const pz = p.fly ? 1.65 : 0.4;
@@ -765,6 +921,23 @@ export function fireTower(S: GameState, g: GemCell): boolean {
       p.eclipseStacks = Math.min(50, (p.eclipseStacks || 0) + 4);
       p.eclipseT = 6.5;
       const { isCrit, dmg } = rollCrit(p);
+      const second = targets[1];
+      if (second) {
+        spawnBeam(S, {
+          x1: gx,
+          y1: gy,
+          z1: gz,
+          x2: second.x,
+          y2: second.y,
+          z2: 0.7,
+          col: '#ffcc62',
+          core: '#fff',
+          w: 2,
+          life: 0.18,
+          maxLife: 0.18,
+        });
+        applyDamage(S, second, dmg, g);
+      }
       const cols = ['#ffe48a', '#ff7096', '#8ef5ff', '#d49eff'];
       const col = cols[g.shotsFired % cols.length];
       const mult = (1 + p.eclipseStacks * (sp.eclipseStep || 0.45)) * execMult(p, sp.execScale || 6.5);
@@ -788,7 +961,7 @@ export function fireTower(S: GameState, g: GemCell): boolean {
 
       forEachEnemyInRadius(S, p.x, p.y, sp.splashR!, e => {
         addShred(S, e, sp.shred!, 7.0);
-        addSlow(e, sp.slow!, 3.0);
+        addSlow(e, sp.slow!, 3.0, g);
         addAmp(e, sp.amp!, 4.0);
         addLunar(e, sp.lunarCrit!, 5.0);
         addMidas(S, e, sp.midasMult!, 7.0, sp.bossCoin);
@@ -896,13 +1069,13 @@ export function fireTower(S: GameState, g: GemCell): boolean {
       if (!hits.length) return false;
       g.recoil = 1;
       Sound.hit(sp.id, false);
-      spawnRing(S, gx, gy, sp.ringCol, st.range, 0.52);
-      addDecal(S, gx, gy, st.range * 0.72, 'frost');
+      spawnRing(S, gx, gy, sp.ringCol, 0.86, 0.32);
+      addDecal(S, gx, gy, 0.64, 'frost');
       const pm = sp.deathBurst
         ? { dps: sp.poisonDps! * st.m, burst: sp.deathBurst * st.m, tower: g, col: sp.ringCol }
         : null;
       for (const e of hits) {
-        addSlow(e, sp.slow!, 2.2);
+        addSlow(e, sp.slow!, 2.2, g);
         addAmp(e, sp.amp!, 2.4);
         if (sp.poisonDps) addPoison(S, e, sp.poisonDps * st.m, 4.2, g, pm);
         if (sp.rewindDist && g.shotsFired % 3 === 0) rewindEnemy(S, e, sp.rewindDist);
@@ -1342,7 +1515,7 @@ export function fireTower(S: GameState, g: GemCell): boolean {
       p.eclipseT = 6.0;
       const mult = 1 + p.eclipseStacks * sp.eclipseStep!;
       spawnPillar(S, p.x, p.y, '#ff4d73', 1.5, 0.52);
-      spawnRing(S, p.x, p.y, '#c875ff', sp.splashR!, 0.48);
+      spawnRing(S, p.x, p.y, '#c875ff', Math.min(1.6, sp.splashR!), 0.48);
       S.shake = Math.max(S.shake, 5.5);
       Sound.hit('ragnarok_monolith', false);
       const doExile = g.shotsFired % (sp.exileEvery || 5) === 0;
@@ -1657,7 +1830,7 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
     forEachEnemyInRadius(S, p.tx, p.ty, sp.splashR!, e => {
       if (sp.midasMult) addMidas(S, e, sp.midasMult, 6.5, sp.bossCoin || 0);
       if (sp.shred) addShred(S, e, sp.shred, 5.5);
-      if (sp.slow) addSlow(e, sp.slow, 2.5);
+      if (sp.slow) addSlow(e, sp.slow, 2.5, g);
       if (sp.burnDps) {
         e.burnDps = Math.max(e.burnDps, sp.burnDps * st.m * st.techDot);
         e.burnT = Math.max(e.burnT, 3.8);
@@ -1695,7 +1868,7 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
   if (p.kind === 'solar_cataclysm') {
     const sp = SPECIALS.solar_cataclysm;
     spawnPillar(S, p.tx, p.ty, '#ffb84d', 1.35, 0.46);
-    spawnRing(S, p.tx, p.ty, '#ff9838', sp.splashR!, 0.48);
+    spawnRing(S, p.tx, p.ty, '#ff9838', Math.min(1.6, sp.splashR!), 0.48);
     addDecal(S, p.tx, p.ty, sp.splashR! * 0.85, 'scorch');
     spawnShards(S, p.tx, p.ty, 0.5, '#ffe082', 16);
     S.shake = Math.max(S.shake, 4.5);
@@ -1759,7 +1932,7 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
   if (p.kind === 'emerald_tempest' || p.kind === 'chrono_weaver') {
     const sp = SPECIALS[p.kind];
     if (t) {
-      if (sp.slow) addSlow(t, sp.slow, 1.5);
+      if (sp.slow) addSlow(t, sp.slow, 1.5, g);
       applyDamage(S, t, dmg * (t.fly ? sp.airBonus || 1.85 : 1), g, { isCrit });
     }
     spawnShards(S, p.tx, p.ty, p.tz, sp.hi, 4);
@@ -1781,7 +1954,7 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
     });
   } else if (p.kind === 'sapphire') {
     if (t) {
-      addSlow(t, E.slow![q], E.slowT!);
+      addSlow(t, E.slow![q], E.slowT!, g);
       addDecal(S, p.tx, p.ty, 0.75, 'frost');
       applyDamage(S, t, dmg, g, { isCrit });
     }
@@ -1846,8 +2019,12 @@ export function stepSim(S: GameState, dt: number): boolean {
   if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 28);
   if (S.flashAlpha > 0) S.flashAlpha = Math.max(0, S.flashAlpha - dt * 1.6);
   if (S.overdriveT > 0) S.overdriveT = Math.max(0, S.overdriveT - dt);
-  if (S.spellCd.overdrive > 0) S.spellCd.overdrive = Math.max(0, S.spellCd.overdrive - dt);
-  if (S.spellCd.orbital > 0) S.spellCd.orbital = Math.max(0, S.spellCd.orbital - dt);
+  const cooldown = dt * (1 + 0.25 * (S.field.global.glass || 0));
+  S.decreeT = Math.max(0, S.decreeT - dt);
+  S.decreeCd = Math.max(0, S.decreeCd - cooldown);
+  if (S.phase === 'COMBAT') S.soulCd = Math.max(0, S.soulCd - dt);
+  if (S.spellCd.overdrive > 0) S.spellCd.overdrive = Math.max(0, S.spellCd.overdrive - cooldown);
+  if (S.spellCd.orbital > 0) S.spellCd.orbital = Math.max(0, S.spellCd.orbital - cooldown);
 
   const qSpeedMul = 1 + Math.min(2.2, S.minerEffLv * 0.04);
   for (const d of S.quarryDrones) {
@@ -1966,7 +2143,7 @@ export function stepSim(S: GameState, dt: number): boolean {
               maxLife: 0.16,
               jagged: true,
             });
-            if (z.slow) addSlow(v, z.slow, 1.4);
+            if (z.slow) addSlow(v, z.slow, 1.4, z.tower);
             if (z.stunT && Math.random() < 0.42) addStun(v, z.stunT);
             if (z.mirrorPct) addMirror(v, z.mirrorPct, z.mirrorDur!, z.mirrorRad!, z.mirrorBase!, z.tower);
             applyDamage(S, v, z.zapDmg || 50, z.tower, { pure: isDoom, silent: true });
@@ -1974,8 +2151,8 @@ export function stepSim(S: GameState, dt: number): boolean {
         }
       }
     } else {
-      forEachEnemyInRadius(S, z.x, z.y, z.r, e => {
-        if (z.slow) addSlow(e, z.slow, 0.35);
+      forEachEnemyInRadius(S, z.x, z.y, z.r, (e) => {
+        if (z.slow) addSlow(e, z.slow, 0.35, z.tower);
         if (z.shred) addShred(S, e, z.shred, 1.5);
         if (z.dps) applyDamage(S, e, z.dps * dt, z.tower, { pure: z.kind !== 'solar', silent: true });
       });
@@ -2110,6 +2287,13 @@ export function stepSim(S: GameState, dt: number): boolean {
     if (leaked) {
       e.dead = true;
       S.enemies.splice(i, 1);
+      if (S.field.global.soul && S.soulCd <= 0) {
+        S.soulCd = 40 / S.field.global.soul;
+        S.report.blocked++;
+        spawnRing(S, e.x, e.y, '#ff99ce', 1.2, 0.5);
+        pushToast(S, '灵魂圣殿抵消一次漏怪', 'good');
+        continue;
+      }
       const loss = e.isBoss ? Math.max(1, Math.ceil(e.leak * (e.hp / e.maxHp))) : e.leak;
       S.report.leaked++;
       S.report.lost += Math.min(loss, S.lives);
@@ -2184,13 +2368,14 @@ export function stepSim(S: GameState, dt: number): boolean {
     const totalInc = totalWaveClearIncome(S);
     S.gold += totalInc;
     S.earnedGold += totalInc;
-    let healSum = 0;
+    let healSum = Math.round(2 * (S.field.global.tree || 0));
     for (const t of keptGems(S)) {
       if (t.specId && SPECIALS[t.specId].waveHeal) healSum += SPECIALS[t.specId].waveHeal!;
     }
-    if (healSum > 0 && S.lives < ECO.maxLives) {
+    if (healSum > 0 && S.lives < lifeCap(S)) {
       const before = S.lives;
-      S.lives = Math.min(ECO.maxLives, S.lives + healSum);
+      S.lives = Math.min(lifeCap(S), S.lives + healSum);
+      S.report.healed += S.lives - before;
       if (S.lives > before) {
         S.floats.push({
           x: WAY[3].x + 0.5,
@@ -2228,7 +2413,7 @@ export function stepSim(S: GameState, dt: number): boolean {
     } else {
       pushToast(
         S,
-        `第 ${S.wave} 波守住！+${fmtNum(totalInc)}金${healSum ? ` · 回+${healSum}命` : ''}${mvp ? ` · MVP【${gemStat(S, mvp).name}】累计+${mvp.mvp * 10}%` : ''}`,
+        `第 ${S.wave} 波守住！+${fmtNum(totalInc)}金${S.report.healed ? ` · 回+${S.report.healed}命` : ''}${mvp ? ` · MVP【${gemStat(S, mvp).name}】累计+${mvp.mvp * 10}%` : ''}`,
         'good',
       );
       S.wave++;

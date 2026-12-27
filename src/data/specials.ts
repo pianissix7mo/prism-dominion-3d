@@ -1,3 +1,4 @@
+import { relics, sigils, type Sigil } from './relics';
 import type { ElementId } from './elements';
 
 export type SpecialTier = 'legendary' | 'mythic' | 'eternal' | 'immortal';
@@ -10,6 +11,7 @@ export type RecipeReq =
   | { kind: 'anyEternal' };
 
 export interface SpecialDef {
+  sigil?: Sigil;
   id: string;
   tier: SpecialTier;
   cat: SpecialCat;
@@ -97,6 +99,7 @@ export interface SpecialDef {
 }
 
 export const SPECIALS: Record<string, SpecialDef> = {
+  ...relics,
   // === TIER 1: LEGENDARY (20) ===
   astral_prism: {
     id: 'astral_prism', tier: 'legendary', cat: 'burst', roleTag: '棱光暴击', name: '星辰棱镜', cut: 'leg_prism',
@@ -375,12 +378,13 @@ export const SPECIALS: Record<string, SpecialDef> = {
     mirrorPct: 0.8, mirrorDur: 2.2, mirrorRad: 4.5, mirrorBase: 12000,
     eclipseStep: 0.45, lunarCrit: 0.45, midasMult: 2.2, bossCoin: 80,
     critC: 0.75, critX: 7.5, waveHeal: 5, waveGold: 260, cataclysmEvery: 3,
-    brief: '【不朽 · 任意4永恒融合】18格全图主宰 · 16神舰 · 16格帝皇光环 · 25%斩杀 · 全图鸿蒙湮灭！',
-    desc: '凌驾万界的四阶不朽真神：完整累加继承4座永恒全部星级/MVP/贪婪！自带16格逆天全图光环(+150%速/+120%伤/+40%暴/+150%暴伤)、16架鸿蒙神舰、12连锁超新星棱柱、碎魂+80%镜爆+残血斩杀，每3击触发全图鸿蒙湮灭(25%斩杀/Boss 6%、泰坦 2.5%、回溯放逐、深渊奇点+猩红灾雷)，每波+5命+260金！',
+    brief: '【唯一 · 任意4永恒 · 重复+10级】18格全图主宰 · 16神舰 · 16格帝皇光环 · 25%斩杀 · 全图鸿蒙湮灭！',
+    desc: '凌驾万界的四阶不朽真神：全场唯一，重复融合升10级。继承最高星与累计MVP、贪婪。自带16格逆天全图光环(+150%速/+120%伤/+40%暴/+150%暴伤)、16架鸿蒙神舰、12连锁超新星棱柱、碎魂+80%镜爆+残血斩杀，每3击触发全图鸿蒙湮灭(25%斩杀/Boss 6%、泰坦 2.5%、回溯放逐、深渊奇点+猩红灾雷)，每波+5命+260金！',
   },
 };
 
 export const LEGEND_IDS = [
+  ...sigils.map(s => 'relic_' + s),
   'astral_prism', 'voltaic_core', 'glacial_monolith', 'magma_heart', 'plague_crown', 'crimson_supernova',
   'emerald_tempest', 'void_rift', 'midas_chalice', 'harmonic_spire', 'obsidian_hammer', 'siphon_eclipse',
   'aegis_bastion', 'swarm_hive', 'storm_beacon', 'blood_prism',
@@ -388,6 +392,7 @@ export const LEGEND_IDS = [
 ];
 
 export const MYTHIC_IDS = [
+  ...sigils.map(s => 'order_' + s),
   'celestial_arbiter', 'permafrost_calamity', 'solar_cataclysm', 'chrono_weaver', 'sovereign_treasury',
   'abyssal_judge', 'valkyrie_carrier', 'cataclysm_mirror', 'lunar_eclipse_halo', 'solar_amber_dynasty',
 ];
