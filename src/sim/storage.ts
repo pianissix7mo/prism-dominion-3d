@@ -4,6 +4,8 @@ import { freshReport, readRun, type Run } from './progression';
 import { CELLS, ECO } from '../data/constants';
 import { computeCoachAdvice } from './coach';
 import {
+  mulberry,
+  pushToast,
   refreshAuras,
   reroute,
   syncCombatDrones,
@@ -11,6 +13,7 @@ import {
   type BoardCell,
   type GamePhase,
   type GameState,
+  type CombatDrone,
   type GemCell,
   type SlotItem,
 } from './state';
@@ -21,6 +24,17 @@ export const SAVE_VERSION = 1;
 export interface SavedGameSnapshot {
   run?: Run;
   endSnapshot?: GameState['endSnapshot'];
+  // Optional v1 additions: older saves remain readable.
+  waveStart?: true;
+  rngState?: number;
+  combatState?: {
+    time: number;
+    decreeCd: number;
+    decreeT: number;
+    spellCd: GameState['spellCd'];
+    overdriveT: number;
+    drones: CombatDrone[];
+  };
   version: number;
   savedAt: number;
   wave: number;
@@ -64,10 +78,28 @@ export interface SaveMeta {
   savedAt: number;
 }
 
+// Capture before any startWave mutation. Combat can change the economy,
+// board, hit counters and RNG; a READY save must never mix post-kill values
+// with an unstarted enemy queue.
+const waveStarts = new WeakMap<GameState, SavedGameSnapshot>();
+
+export function captureWaveStart(S: GameState): void {
+  if (S.phase !== 'READY') return;
+  const checkpoint: SavedGameSnapshot = { ...serializeGameState(S), waveStart: true };
+  waveStarts.set(S, checkpoint);
+  // Also save immediately: a crash or tab kill may skip beforeunload.
+  writeSaveSnapshot(checkpoint);
+}
+
 export function serializeGameState(S: GameState): SavedGameSnapshot {
-  // If saved mid-combat, restore safely to READY before the wave begins
-  const safePhase: GamePhase =
-    S.phase === 'COMBAT' ? 'READY' : S.phase === 'VICTORY' ? 'VICTORY' : S.phase;
+  if (S.phase === 'COMBAT') {
+    const checkpoint = waveStarts.get(S);
+    if (!checkpoint || checkpoint.wave !== S.wave) {
+      // Do not overwrite the last safe save if no checkpoint is available.
+      throw new Error('Missing wave-start checkpoint');
+    }
+    return structuredClone({ ...checkpoint, savedAt: Date.now() });
+  }
 
   const cells: BoardCell[] = S.cells.map(cell => {
     if (!cell) return null;
@@ -76,7 +108,6 @@ export function serializeGameState(S: GameState): SavedGameSnapshot {
       ...cell,
       gifts: undefined,
       beneficiaries: undefined,
-      cd: 0,
       recoil: 0,
       dropAnim: 0,
       waveDmg: 0,
@@ -87,10 +118,19 @@ export function serializeGameState(S: GameState): SavedGameSnapshot {
   return {
     version: SAVE_VERSION,
     run: readRun(S.run),
-    endSnapshot: S.endSnapshot,
+    endSnapshot: S.endSnapshot ? { ...S.endSnapshot } : null,
+    rngState: S.rnd.snapshot(),
+    combatState: {
+      time: S.time,
+      decreeCd: S.decreeCd,
+      decreeT: S.decreeT,
+      spellCd: { ...S.spellCd },
+      overdriveT: S.overdriveT,
+      drones: S.drones.map(d => ({ ...d })),
+    },
     savedAt: Date.now(),
     wave: S.wave,
-    phase: safePhase,
+    phase: S.phase,
     endless: S.endless,
     diff: S.diff,
     risk: S.risk,
@@ -134,10 +174,16 @@ export function validateSavePayload(raw: unknown): SavedGameSnapshot | null {
 export function deserializeIntoState(S: GameState, snap: SavedGameSnapshot): boolean {
   if (!validateSavePayload(snap)) return false;
 
+  waveStarts.delete(S);
+  if (Number.isSafeInteger(snap.rngState)) S.rnd = mulberry(snap.rngState!);
   S.cells = snap.cells.map((cell) => (cell ? { ...cell } : null));
   consolidate(S);
   S.soulCd = snap.soulCd || 0;
-  S.decreeCd = S.decreeT = 0;
+  const nonnegative = (value: number | undefined) =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0;
+  const combat = snap.combatState;
+  S.decreeCd = nonnegative(combat?.decreeCd);
+  S.decreeT = nonnegative(combat?.decreeT);
   S.run = readRun(snap.run);
   S.report = freshReport();
   S.wave = snap.wave;
@@ -200,8 +246,12 @@ export function deserializeIntoState(S: GameState, snap: SavedGameSnapshot): boo
   S.flashAlpha = 0;
   S.cameraFocusEvent = null;
   S.endSnapshot = S.phase === 'VICTORY' ? (snap.endSnapshot ?? null) : null;
-  S.spellCd = { overdrive: 0, orbital: 0 };
-  S.overdriveT = 0;
+  S.spellCd = {
+    overdrive: nonnegative(combat?.spellCd?.overdrive),
+    orbital: nonnegative(combat?.spellCd?.orbital),
+  };
+  S.overdriveT = nonnegative(combat?.overdriveT);
+  S.time = nonnegative(combat?.time);
 
   if (S.phase === 'VICTORY' && !S.endSnapshot) freezeEndSnapshot(S, true);
   S.boardVersion++;
@@ -209,17 +259,46 @@ export function deserializeIntoState(S: GameState, snap: SavedGameSnapshot): boo
   syncQuarryDrones(S);
   refreshAuras(S);
   syncCombatDrones(S);
+  // Rebuild drones from valid tower owners, then recover their pre-wave pose,
+  // cooldown and iteration order. Legacy saves simply use rebuilt defaults.
+  if (Array.isArray(combat?.drones)) {
+    const rebuilt = new Map(S.drones.map(d => [`${d.ownerId}:${d.idx}`, d]));
+    const restored: CombatDrone[] = [];
+    for (const old of combat.drones) {
+      if (!old) continue;
+      const key = `${old.ownerId}:${old.idx}`;
+      const drone = rebuilt.get(key);
+      if (!drone || ![old.x, old.y, old.ang, old.cd].every(Number.isFinite)) continue;
+      drone.x = old.x;
+      drone.y = old.y;
+      drone.ang = old.ang;
+      drone.cd = old.cd;
+      restored.push(drone);
+      rebuilt.delete(key);
+    }
+    S.drones = [...restored, ...rebuilt.values()];
+  }
   computeCoachAdvice(S);
+  if (snap.waveStart && S.phase === 'READY') {
+    pushToast(S, '已恢复至本波开战前，战斗收益与消耗一并回退。');
+  }
   return true;
 }
 
-export function saveGame(S: GameState): boolean {
-  if (typeof window === 'undefined' || !window.localStorage) return false;
-  if (S.phase === 'DEFEAT') return false;
+function writeSaveSnapshot(snap: SavedGameSnapshot): boolean {
   try {
-    const snap = serializeGameState(S);
+    if (typeof window === 'undefined' || !window.localStorage) return false;
     window.localStorage.setItem(SAVE_KEY, JSON.stringify(snap));
     return true;
+  } catch {
+    return false;
+  }
+}
+
+export function saveGame(S: GameState): boolean {
+  if (S.phase === 'DEFEAT') return false;
+  try {
+    return writeSaveSnapshot(serializeGameState(S));
   } catch {
     return false;
   }

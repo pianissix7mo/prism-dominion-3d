@@ -14,6 +14,7 @@ import { CrystalTowerManager } from './crystals';
 import { InstancedEntities } from './entities';
 import { VfxRenderer } from './vfx';
 import { BoardPicker3D } from './picker';
+import { TouchTapTracker } from './touch-tap';
 
 export type CameraMode = 'diorama' | 'topdown';
 export type QualityMode = 'high' | 'medium' | 'low';
@@ -178,6 +179,7 @@ export class PrismEngine {
   private downX = 0;
   private downY = 0;
   private downBtn = -1;
+  private touchTap = new TouchTapTracker();
 
   constructor(
     container: HTMLElement,
@@ -337,6 +339,8 @@ export class PrismEngine {
     dom.addEventListener('pointerdown', this.onPointerDown);
     dom.addEventListener('pointermove', this.onPointerMove);
     dom.addEventListener('pointerup', this.onPointerUp);
+    dom.addEventListener('pointercancel', this.onPointerCancel);
+    dom.addEventListener('lostpointercapture', this.onPointerCancel);
     dom.addEventListener('pointerleave', this.onPointerLeave);
     dom.addEventListener('webglcontextlost', this.onWebglContextLost);
     dom.addEventListener('webglcontextrestored', this.onWebglContextRestored);
@@ -360,12 +364,17 @@ export class PrismEngine {
   };
 
   private onPointerDown = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') {
+      this.touchTap.down(e);
+      return;
+    }
     this.downX = e.clientX;
     this.downY = e.clientY;
     this.downBtn = e.button;
   };
 
   private onPointerMove = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') this.touchTap.move(e);
     if (this.isTitleMode) return;
     const now = performance.now();
     if (now - this.hoverThrottle < 22) return;
@@ -383,24 +392,35 @@ export class PrismEngine {
   };
 
   private onPointerUp = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') {
+      const tap = this.touchTap.up(e);
+      if (!this.isTitleMode && tap) this.clickBoard(e);
+      return;
+    }
+    const button = this.downBtn;
+    this.downBtn = -1;
     if (this.isTitleMode) return;
     const moved = Math.hypot(e.clientX - this.downX, e.clientY - this.downY);
-    const tapLimit = e.pointerType === 'touch' ? 12 : 7;
-    if (this.downBtn === 2 && moved < 6 && this.state.forgeMode) {
+    if (button === 2 && moved < 6 && this.state.forgeMode) {
       this.callbacks.onCancelForge();
       return;
     }
-    if ((this.downBtn === 0 || e.pointerType === 'touch') && moved < tapLimit) {
-      const rect = this.renderer.domElement.getBoundingClientRect();
-      const cell = this.picker.pickCell(e.clientX, e.clientY, rect, this.camera);
-      if (cell >= 0) {
-        this.callbacks.onCellClick(cell);
-      }
-    }
-    this.downBtn = -1;
+    if (button === 0 && moved < 7) this.clickBoard(e);
   };
 
-  private onPointerLeave = (): void => {
+  private clickBoard(e: PointerEvent): void {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const cell = this.picker.pickCell(e.clientX, e.clientY, rect, this.camera);
+    if (cell >= 0) this.callbacks.onCellClick(cell);
+  }
+
+  private onPointerCancel = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') this.touchTap.cancel(e);
+    else this.downBtn = -1;
+  };
+
+  private onPointerLeave = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') this.touchTap.cancel(e);
     this.state.hoverCell = -1;
     this.state.hoverPreview = null;
   };
@@ -739,6 +759,8 @@ export class PrismEngine {
     dom.removeEventListener('pointerdown', this.onPointerDown);
     dom.removeEventListener('pointermove', this.onPointerMove);
     dom.removeEventListener('pointerup', this.onPointerUp);
+    dom.removeEventListener('pointercancel', this.onPointerCancel);
+    dom.removeEventListener('lostpointercapture', this.onPointerCancel);
     dom.removeEventListener('pointerleave', this.onPointerLeave);
     dom.removeEventListener('webglcontextlost', this.onWebglContextLost);
     dom.removeEventListener('webglcontextrestored', this.onWebglContextRestored);
