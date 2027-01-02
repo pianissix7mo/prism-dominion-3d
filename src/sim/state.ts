@@ -330,7 +330,7 @@ export interface GameState {
   effects: number;
   run: Run;
   report: Report;
-  rnd: () => number;
+  rnd: ReturnType<typeof mulberry>;
   cells: BoardCell[];
   boardVersion: number;
   phase: GamePhase;
@@ -416,14 +416,16 @@ export interface GameState {
   } | null;
 }
 
-export const mulberry = (seed: number): (() => number) => {
+export const mulberry = (seed: number) => {
   let a = seed | 0;
-  return () => {
+  const next = () => {
     a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+  // Expose the current generator state without changing its sequence.
+  return Object.assign(next, { snapshot: () => a });
 };
 
 export function createInitialState(seed = 1): GameState {

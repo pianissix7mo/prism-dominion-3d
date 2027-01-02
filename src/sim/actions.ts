@@ -9,6 +9,7 @@ import { getWaveSpec } from '../data/waves';
 import { Sound } from '../audio/sound';
 import { computeCoachAdvice } from './coach';
 import { applyDamage, addSlow } from './combat';
+import { captureWaveStart } from './storage';
 import {
   allGems,
   candGems,
@@ -1025,6 +1026,7 @@ export function castOrbitalStrike(S: GameState): boolean {
 
 export function startWave(S: GameState): boolean {
   if (S.phase !== 'READY' || S.run.offers.length) return false;
+  captureWaveStart(S);
   S.report = freshReport();
   S.report.wave = S.wave;
   const rule = ruleFor(S);
