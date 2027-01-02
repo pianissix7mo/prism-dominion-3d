@@ -1,8 +1,9 @@
-import { ECO, QUAL, WAY_SET, CELLS, gxOf, gyOf } from '../data/constants';
+import { ECO, QUAL, CELLS, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS, ELEM_KEYS, type ElementId } from '../data/elements';
 import { ALL_SPEC_IDS, ETERNAL_IDS, LEGEND_IDS, MYTHIC_IDS, SPECIALS, type SpecialDef } from '../data/specials';
 import { BLUEPRINTS } from '../data/blueprints';
 import { getWaveSpec } from '../data/waves';
+import type { MapChoice } from './maps';
 import {
   allGems,
   candGems,
@@ -19,6 +20,7 @@ import {
   previewCell,
   refreshAuras,
   rollQFromU,
+  stateWaySet,
   syncCombatDrones,
   type GameState,
   type GemCell,
@@ -35,6 +37,7 @@ import {
   castOrbitalStrike,
   castOverdrive,
   createGemObj,
+  discardAllCandidates,
   enterEndless,
   fuseSpecial,
   initGame,
@@ -45,6 +48,7 @@ import {
   upgradeQuality,
 } from './actions';
 import { castDecree, stepSim } from './combat';
+import { SOVEREIGN_TOWER_CAP, type GuardianId } from './guardians';
 import { chooseBlessing, evolve, type Blessing, type Path } from './progression';
 
 export type StrategyId =
@@ -67,6 +71,8 @@ export interface StrategyConfig {
   bpId: string | null;
   diff: number;
   maxWave: number;
+  guardian?: GuardianId;
+  mapChoice?: MapChoice;
   preferElems: ElementId[];
   preferSpecs: string[];
   preferBlessings: Blessing[];
@@ -558,7 +564,10 @@ function spendBetweenWaves(S: GameState, cfg: StrategyConfig): void {
   }
 
   // 7. Direct Forge missing piece for a 1-away preferred recipe (if allowed)
-  if (cfg.allowDirectForge && cfg.allowFuse && S.wave >= 6) {
+  const canForgeByGuardian =
+    S.run.guardian !== 'alchemist' &&
+    (S.run.guardian !== 'sovereign' || keptGems(S).length < SOVEREIGN_TOWER_CAP);
+  if (cfg.allowDirectForge && cfg.allowFuse && canForgeByGuardian && S.wave >= 6) {
     const costQ2 = ECO.directForgeCost(2, S.directForgeBuys[2] || 0);
     const costQ3 = ECO.directForgeCost(3, S.directForgeBuys[3] || 0);
     const pool = cfg.preferSpecs.length ? cfg.preferSpecs : LEGEND_IDS;
@@ -678,8 +687,9 @@ export function simulateRun(
     const S = createInitialState(seed);
     S.effects = 0; // Disable cosmetic VFX allocations during headless benchmark
     S.activeBpId = cfg.bpId;
-    initGame(S, cfg.diff);
+    initGame(S, cfg.diff, cfg.guardian ?? 'none', cfg.mapChoice ?? 'citadel');
     S.activeBpId = cfg.bpId;
+    const waySet = stateWaySet(S);
 
     const waveSnapshots: RunResult['waveSnapshots'] = [];
     let deathWave: number | null = null;
@@ -705,14 +715,14 @@ export function simulateRun(
             for (let y = 5; y <= 17 && spot < 0; y += 2) {
               for (let x = 5; x <= 17 && spot < 0; x += 2) {
                 const c = y * 23 + x;
-                if (S.cells[c] === null && !WAY_SET.has(c) && previewCell(S, c)?.ok) {
+                if (S.cells[c] === null && !waySet.has(c) && previewCell(S, c)?.ok) {
                   spot = c;
                 }
               }
             }
             if (spot < 0) {
               for (let c = 0; c < CELLS && spot < 0; c++) {
-                if (!WAY_SET.has(c) && S.cells[c]?.type !== 'GEM' && previewCell(S, c)?.ok) spot = c;
+                if (!waySet.has(c) && S.cells[c]?.type !== 'GEM' && previewCell(S, c)?.ok) spot = c;
               }
             }
             if (spot < 0 || !placeAt(S, spot, true)) break;
@@ -722,7 +732,7 @@ export function simulateRun(
           // Fallback: if any unplaced slots remain (tight board), place on any valid cell
           if (S.phase === 'PLACE') {
             for (let c = 0; c < CELLS && S.phase === 'PLACE'; c++) {
-              if (!WAY_SET.has(c) && S.cells[c]?.type !== 'GEM' && previewCell(S, c)?.ok) {
+              if (!waySet.has(c) && S.cells[c]?.type !== 'GEM' && previewCell(S, c)?.ok) {
                 placeAt(S, c, true);
               }
             }
@@ -738,7 +748,9 @@ export function simulateRun(
           if (cands.length) {
             cands.sort((a, b) => scoreCandidate(S, b, cfg) - scoreCandidate(S, a, cfg));
             const best = cands[0];
-            pickCandidate(S, best, comboSteps(S, best) > 0);
+            if (!pickCandidate(S, best, comboSteps(S, best) > 0)) {
+              discardAllCandidates(S);
+            }
           }
         }
       }

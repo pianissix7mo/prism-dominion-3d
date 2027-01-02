@@ -12,10 +12,13 @@ import {
 import { ELEMENTS } from '../data/elements';
 import { SPECIALS, type RecipeReq } from '../data/specials';
 import { BLUEPRINTS } from '../data/blueprints';
+import { MAPS } from '../sim/maps';
 import {
   currentHand,
   gemStat,
+  recipeQualityDiscount,
   selectedGem,
+  stateWaySet,
   towerAuraInfo,
   type GameState,
   type GemCell,
@@ -23,6 +26,7 @@ import {
 
 const MAX_HOLO = 180;
 const MAX_ING_BEACONS = 6;
+const MAX_CAND_RINGS = 6;
 
 // 3-color Blueprint preview palette (pre-allocated, zero GC)
 const HOLO_EMPTY_WALL = new THREE.Color('#47d7ff'); // Cyan: empty buildable wall
@@ -30,11 +34,11 @@ const HOLO_EMPTY_STAR = new THREE.Color('#ffe070'); // Gold: empty prime ★ tow
 const HOLO_REUSE = new THREE.Color('#4ee89e'); // Emerald: reusable existing wall / tower on ★ slot
 const HOLO_CONFLICT = new THREE.Color('#ff5470'); // Crimson: occupied conflict (gem on wall slot)
 
-function gemMatchesReq(g: GemCell, req: RecipeReq): boolean {
+function gemMatchesReq(g: GemCell, req: RecipeReq, discount = 0): boolean {
   if (req.kind === 'anyEternal') return !!(g.specId && SPECIALS[g.specId]?.tier === 'eternal');
-  if (req.kind === 'anyFlawless') return !g.specId && g.q >= 3;
+  if (req.kind === 'anyFlawless') return !g.specId && g.q >= Math.max(0, 3 - discount);
   if (req.kind === 'spec') return g.specId === req.specId;
-  return !g.specId && g.elem === req.elem && g.q >= req.minQ;
+  return !g.specId && g.elem === req.elem && g.q >= Math.max(0, req.minQ - discount);
 }
 
 export class BoardPicker3D {
@@ -61,7 +65,7 @@ export class BoardPicker3D {
   private holoRouteMat: THREE.LineBasicMaterial;
   private lastHoloKey = '';
 
-  // Candidate rings during PICK phase
+  // Candidate rings during PICK phase (up to 6 for Alchemist)
   private candRings: THREE.Mesh[] = [];
 
   // Recipe ingredient 3D highlight pillars + rings (for 36 four-tier towers)
@@ -148,10 +152,10 @@ export class BoardPicker3D {
     this.auraRing.visible = false;
     this.group.add(this.auraRing);
 
-    // Candidate pulsing halos (5 slots)
+    // Candidate pulsing halos (up to 6 slots)
     const cRingGeo = this.trackGeo(new THREE.RingGeometry(0.46, 0.58, 24));
     cRingGeo.rotateX(-Math.PI / 2);
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < MAX_CAND_RINGS; i++) {
       const m = this.trackMat(
         new THREE.MeshBasicMaterial({
           color: 0x62f2c8,
@@ -276,9 +280,12 @@ export class BoardPicker3D {
   }
 
   private syncBlueprintHolo(S: GameState): void {
-    const bpId = S.previewBpId || (S.coachOn && S.phase === 'PLACE' ? S.activeBpId : null);
+    const allowBp = !!MAPS[S.mapId]?.classicBlueprints;
+    const bpId = allowBp
+      ? S.previewBpId || (S.coachOn && S.phase === 'PLACE' ? S.activeBpId : null)
+      : null;
     const isFullPreview = !!S.previewBpId;
-    const key = `${bpId || ''}_${isFullPreview ? 1 : 0}_${S.boardVersion}`;
+    const key = `${S.mapId}_${bpId || ''}_${isFullPreview ? 1 : 0}_${S.boardVersion}`;
     if (key === this.lastHoloKey) return;
     this.lastHoloKey = key;
 
@@ -297,6 +304,19 @@ export class BoardPicker3D {
     let count = 0;
     for (let i = 0; i < bp.order.length && count < MAX_HOLO; i++) {
       const c = bp.order[i];
+      if (S.terrain[c] === 'rift') {
+        if (!isFullPreview) continue;
+        const wx = gridToWorldX(gxOf(c) + 0.5);
+        const wz = gridToWorldZ(gyOf(c) + 0.5);
+        this.dummy.position.set(wx, 0.14, wz);
+        this.dummy.rotation.set(0, 0, 0);
+        this.dummy.scale.set(1, 1.2, 1);
+        this.dummy.updateMatrix();
+        this.holoMesh.setMatrixAt(count, this.dummy.matrix);
+        this.holoMesh.setColorAt(count, HOLO_CONFLICT);
+        count++;
+        continue;
+      }
       const cell = S.cells[c];
       const isStar = bp.towerSet.has(c);
 
@@ -319,7 +339,8 @@ export class BoardPicker3D {
 
       const wx = gridToWorldX(gxOf(c) + 0.5);
       const wz = gridToWorldZ(gyOf(c) + 0.5);
-      this.dummy.position.set(wx, 0.115 * heightScale, wz);
+      const baseY = S.terrain[c] === 'highland' ? 0.34 : 0;
+      this.dummy.position.set(wx, baseY + 0.115 * heightScale, wz);
       this.dummy.rotation.set(0, 0, 0);
       this.dummy.scale.set(1, heightScale, 1);
       this.dummy.updateMatrix();
@@ -343,7 +364,8 @@ export class BoardPicker3D {
 
   private syncRecipeHighlights(S: GameState): void {
     const specId = S.hoverSpecId;
-    const key = `${specId || ''}_${S.boardVersion}`;
+    const discount = recipeQualityDiscount(S);
+    const key = `${specId || ''}_${S.boardVersion}_${discount}`;
     if (key === this.lastIngKey) return;
     this.lastIngKey = key;
     this.ingCells.length = 0;
@@ -359,7 +381,7 @@ export class BoardPicker3D {
       for (let i = 0; i < CELLS; i++) {
         const cell = S.cells[i];
         if (!cell || cell.type !== 'GEM' || used.has(cell.id)) continue;
-        if (!gemMatchesReq(cell, req)) continue;
+        if (!gemMatchesReq(cell, req, discount)) continue;
         if (!best || (cell.cand && !best.cand) || cell.q < best.q) {
           best = cell;
         }
@@ -379,17 +401,33 @@ export class BoardPicker3D {
 
     // 1. Hover Frame
     if (S.hoverCell >= 0) {
+      const hoverY = S.terrain[S.hoverCell] === 'highland' ? 0.405 : 0.065;
       this.hoverFrame.visible = true;
       this.hoverFrame.position.set(
         gridToWorldX(gxOf(S.hoverCell) + 0.5),
-        0.065,
+        hoverY,
         gridToWorldZ(gyOf(S.hoverCell) + 0.5),
       );
-      const placing = S.phase === 'PLACE' || !!S.forgeMode;
-      if (placing && S.hoverPreview) {
-        this.hoverMat.color.setHex(S.hoverPreview.ok ? 0x54f0c0 : 0xff5a6e);
+      if (S.terraformMode) {
+        const validTf =
+          S.terraformMode === 'raise_highland'
+            ? !stateWaySet(S).has(S.hoverCell) && S.terrain[S.hoverCell] === null
+            : S.terrain[S.hoverCell] === 'rift';
+        this.hoverMat.color.setHex(validTf ? 0x54f0c0 : 0xff5a6e);
+      } else if (S.swapMode >= 0) {
+        const target = S.cells[S.hoverCell];
+        const validSwap =
+          S.hoverCell !== S.swapMode && target !== null && !(target.type === 'GEM' && target.cand);
+        this.hoverMat.color.setHex(
+          S.hoverCell === S.swapMode ? 0xffe082 : validSwap ? 0x54f0c0 : 0xff5a6e,
+        );
       } else {
-        this.hoverMat.color.setHex(0x88dcff);
+        const placing = S.phase === 'PLACE' || !!S.forgeMode;
+        if (placing && S.hoverPreview) {
+          this.hoverMat.color.setHex(S.hoverPreview.ok ? 0x54f0c0 : 0xff5a6e);
+        } else {
+          this.hoverMat.color.setHex(0x88dcff);
+        }
       }
       const sc = 0.96 + Math.sin(time * 6) * 0.04;
       this.hoverFrame.scale.setScalar(sc);
@@ -400,14 +438,22 @@ export class BoardPicker3D {
     // 2. Selected Cell Frame + Range & Aura Rings
     const hover=S.cells[S.hoverCell];
     const selG = hover?.type==='GEM' ? hover : selectedGem(S);
-    if (S.selectedCell >= 0) {
+    const frameCell = S.swapMode >= 0 ? S.swapMode : S.selectedCell;
+    if (frameCell >= 0) {
+      const selY = S.terrain[frameCell] === 'highland' ? 0.412 : 0.072;
       this.selectFrame.visible = true;
       this.selectFrame.position.set(
-        gridToWorldX(gxOf(S.selectedCell) + 0.5),
-        0.072,
-        gridToWorldZ(gyOf(S.selectedCell) + 0.5),
+        gridToWorldX(gxOf(frameCell) + 0.5),
+        selY,
+        gridToWorldZ(gyOf(frameCell) + 0.5),
       );
-      this.selectMat.color.setHex(selectedGem(S)?.locked ? 0x62f2c8 : 0xffe082);
+      if (S.swapMode >= 0) {
+        this.selectMat.color.setHex(0x52f2ff);
+        this.selectFrame.scale.setScalar(1.02 + Math.sin(time * 9) * 0.08);
+      } else {
+        this.selectMat.color.setHex(selectedGem(S)?.locked ? 0x62f2c8 : 0xffe082);
+        this.selectFrame.scale.setScalar(1);
+      }
     } else {
       this.selectFrame.visible = false;
     }
@@ -439,7 +485,10 @@ export class BoardPicker3D {
         this.auraRing.visible = false;
       }
     } else if (hand && S.hoverCell >= 0 && S.hoverPreview?.ok) {
-      const r = ELEMENTS[hand.elem].range + QUAL[hand.q].rangeAdd;
+      const r =
+        ELEMENTS[hand.elem].range +
+        QUAL[hand.q].rangeAdd +
+        (S.terrain[S.hoverCell] === 'highland' ? 1.5 : 0);
       this.rangeRing.visible = true;
       this.rangeRing.position.set(
         gridToWorldX(gxOf(S.hoverCell) + 0.5),
@@ -457,12 +506,13 @@ export class BoardPicker3D {
     // 3. Candidate rings during PICK phase (zero per-frame array allocation)
     let cIdx = 0;
     if (S.phase === 'PICK') {
-      for (let i = 0; i < CELLS && cIdx < 5; i++) {
+      for (let i = 0; i < CELLS && cIdx < MAX_CAND_RINGS; i++) {
         const cell = S.cells[i];
         if (!cell || cell.type !== 'GEM' || !cell.cand) continue;
         const ring = this.candRings[cIdx];
         ring.visible = true;
-        ring.position.set(gridToWorldX(gxOf(cell.c) + 0.5), 0.088, gridToWorldZ(gyOf(cell.c) + 0.5));
+        const ry = S.terrain[cell.c] === 'highland' ? 0.428 : 0.088;
+        ring.position.set(gridToWorldX(gxOf(cell.c) + 0.5), ry, gridToWorldZ(gyOf(cell.c) + 0.5));
         const isRec = cell.id === S.advice.pickRecId;
         const mat = ring.material as THREE.MeshBasicMaterial;
         mat.color.setHex(isRec ? 0xffe478 : 0x5ae8d0);
@@ -471,7 +521,7 @@ export class BoardPicker3D {
         cIdx++;
       }
     }
-    for (; cIdx < 5; cIdx++) {
+    for (; cIdx < MAX_CAND_RINGS; cIdx++) {
       this.candRings[cIdx].visible = false;
     }
 

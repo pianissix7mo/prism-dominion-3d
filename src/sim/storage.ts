@@ -1,6 +1,8 @@
 import { consolidate } from './formation';
 import { freezeEndSnapshot } from './combat';
+import { MAPS, isMapId, type MapId } from './maps';
 import { freshReport, readRun, type Run } from './progression';
+import { emptyTerrain, sanitizeTerrain, type TerrainMap } from './terrain';
 import { CELLS, ECO } from '../data/constants';
 import { computeCoachAdvice } from './coach';
 import {
@@ -23,6 +25,13 @@ export const SAVE_VERSION = 1;
 
 export interface SavedGameSnapshot {
   run?: Run;
+  mapId?: MapId;
+  terrain?: TerrainMap;
+  swapCharges?: number;
+  swapBuys?: number;
+  terraformCharges?: number;
+  terraformBuys?: number;
+  terraformHighlandsUsed?: number;
   endSnapshot?: GameState['endSnapshot'];
   // Optional v1 additions: older saves remain readable.
   waveStart?: true;
@@ -31,7 +40,7 @@ export interface SavedGameSnapshot {
     time: number;
     decreeCd: number;
     decreeT: number;
-    spellCd: GameState['spellCd'];
+    spellCd: { overdrive: number; orbital: number; singularity?: number };
     overdriveT: number;
     drones: CombatDrone[];
   };
@@ -71,6 +80,7 @@ export interface SaveMeta {
   wave: number;
   diff: number;
   diffName: string;
+  mapName?: string;
   lives: number;
   gold: number;
   towerCount: number;
@@ -103,7 +113,7 @@ export function serializeGameState(S: GameState): SavedGameSnapshot {
 
   const cells: BoardCell[] = S.cells.map(cell => {
     if (!cell) return null;
-    if (cell.type === 'WALL') return { type: 'WALL', c: cell.c };
+    if (cell.type === 'WALL') return cell.elem ? { type: 'WALL', c: cell.c, elem: cell.elem } : { type: 'WALL', c: cell.c };
     const g: GemCell = {
       ...cell,
       gifts: undefined,
@@ -111,6 +121,7 @@ export function serializeGameState(S: GameState): SavedGameSnapshot {
       recoil: 0,
       dropAnim: 0,
       waveDmg: 0,
+      suppressedT: 0,
     };
     return g;
   });
@@ -118,6 +129,13 @@ export function serializeGameState(S: GameState): SavedGameSnapshot {
   return {
     version: SAVE_VERSION,
     run: readRun(S.run),
+    mapId: S.mapId,
+    terrain: [...S.terrain],
+    swapCharges: S.swapCharges,
+    swapBuys: S.swapBuys,
+    terraformCharges: S.terraformCharges,
+    terraformBuys: S.terraformBuys,
+    terraformHighlandsUsed: S.terraformHighlandsUsed,
     endSnapshot: S.endSnapshot ? { ...S.endSnapshot } : null,
     rngState: S.rnd.snapshot(),
     combatState: {
@@ -176,7 +194,33 @@ export function deserializeIntoState(S: GameState, snap: SavedGameSnapshot): boo
 
   waveStarts.delete(S);
   if (Number.isSafeInteger(snap.rngState)) S.rnd = mulberry(snap.rngState!);
+  S.mapId = isMapId(snap.mapId) ? snap.mapId : 'citadel';
   S.cells = snap.cells.map((cell) => (cell ? { ...cell } : null));
+  S.terrain = snap.terrain ? sanitizeTerrain(snap.terrain) : emptyTerrain();
+  S.swapCharges =
+    typeof snap.swapCharges === 'number' && Number.isSafeInteger(snap.swapCharges) && snap.swapCharges >= 0
+      ? snap.swapCharges
+      : 1;
+  S.swapBuys =
+    typeof snap.swapBuys === 'number' && Number.isSafeInteger(snap.swapBuys) && snap.swapBuys >= 0
+      ? snap.swapBuys
+      : 0;
+  S.swapMode = -1;
+  S.terraformCharges =
+    typeof snap.terraformCharges === 'number' && Number.isSafeInteger(snap.terraformCharges) && snap.terraformCharges >= 0
+      ? snap.terraformCharges
+      : 0;
+  S.terraformBuys =
+    typeof snap.terraformBuys === 'number' && Number.isSafeInteger(snap.terraformBuys) && snap.terraformBuys >= 0
+      ? snap.terraformBuys
+      : 0;
+  S.terraformHighlandsUsed =
+    typeof snap.terraformHighlandsUsed === 'number' &&
+    Number.isSafeInteger(snap.terraformHighlandsUsed) &&
+    snap.terraformHighlandsUsed >= 0
+      ? snap.terraformHighlandsUsed
+      : 0;
+  S.terraformMode = null;
   consolidate(S);
   S.soulCd = snap.soulCd || 0;
   const nonnegative = (value: number | undefined) =>
@@ -249,6 +293,7 @@ export function deserializeIntoState(S: GameState, snap: SavedGameSnapshot): boo
   S.spellCd = {
     overdrive: nonnegative(combat?.spellCd?.overdrive),
     orbital: nonnegative(combat?.spellCd?.orbital),
+    singularity: nonnegative(combat?.spellCd?.singularity),
   };
   S.overdriveT = nonnegative(combat?.overdriveT);
   S.time = nonnegative(combat?.time);
@@ -325,10 +370,12 @@ export function loadSaveMeta(): SaveMeta | null {
     if (c && c.type === 'GEM' && !c.cand) towerCount++;
   }
   const diffDef = ECO.diff[snap.diff] || ECO.diff[1];
+  const mapDef = isMapId(snap.mapId) ? MAPS[snap.mapId] : MAPS.citadel;
   return {
     wave: snap.wave,
     diff: snap.diff,
     diffName: diffDef.name,
+    mapName: mapDef.name,
     lives: snap.lives,
     gold: snap.gold,
     towerCount,

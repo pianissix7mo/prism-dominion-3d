@@ -1,7 +1,11 @@
 import { consolidate, lifeCap } from './formation';
-import { invasion } from './invasion';
+import { CONTRACTS, type ContractId } from './contracts';
+import { GUARDIANS, SOVEREIGN_TOWER_CAP, type GuardianId } from './guardians';
+import { invasion, type Trait } from './invasion';
+import { MAPS, pickRandomMapId, type MapChoice } from './maps';
 import { freshRun, freshReport, ruleFor } from './progression';
-import { CELLS, ECO, QUAL, WAY_SET, coordLabel, fmtNum, gxOf, gyOf } from '../data/constants';
+import { countTerrain, generateTerrain } from './terrain';
+import { CELLS, ECO, QUAL, coordLabel, fmtNum, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS, ELEM_KEYS, type ElementId } from '../data/elements';
 import { SPECIALS } from '../data/specials';
 import { BLUEPRINTS } from '../data/blueprints';
@@ -11,11 +15,14 @@ import { computeCoachAdvice } from './coach';
 import { applyDamage, addSlow } from './combat';
 import { captureWaveStart } from './storage';
 import {
+  MAX_TERRAFORM_HIGHLANDS,
   allGems,
   candGems,
   cellCoverage,
   comboSteps,
   currentHand,
+  effectiveExcavateCost,
+  effectiveRerollCost,
   gemCoverage,
   gemStat,
   keptGems,
@@ -26,16 +33,21 @@ import {
   refreshAuras,
   reroute,
   rollQFromU,
+  spawnBeam,
   spawnPillar,
   spawnRing,
   spawnRune,
   spawnShards,
+  stateWaySet,
+  swapBuyCost,
   syncCombatDrones,
   syncQuarryDrones,
+  terraformBuyCost,
   type BoardCell,
   type GameState,
   type GemCell,
   type SpawnSpec,
+  type TerraformMode,
 } from './state';
 
 export const TECH_BASES = {
@@ -97,14 +109,29 @@ function cloneBoard(cells: BoardCell[]): BoardCell[] {
   return cells.map(v => (v ? { ...v } : null));
 }
 
-export function initGame(S: GameState, diffIdx = S.diff): void {
+export function initGame(
+  S: GameState,
+  diffIdx = S.diff,
+  guardian: GuardianId = S.run.guardian,
+  mapChoice: MapChoice = 'citadel',
+): void {
   S.run = freshRun();
   S.run.seed = Math.floor(S.rnd() * 0x100000000);
+  S.run.guardian = guardian;
+  S.mapId = mapChoice === 'random' ? pickRandomMapId(S.rnd) : mapChoice;
   S.report = freshReport();
   const prevBp = S.activeBpId;
   const prevCoach = S.coachOn;
   S.diff = diffIdx;
   S.cells = new Array<BoardCell>(CELLS).fill(null);
+  S.terrain = generateTerrain(S.rnd, S.mapId);
+  S.swapCharges = guardian === 'architect' ? 3 : 1;
+  S.swapBuys = 0;
+  S.swapMode = -1;
+  S.terraformCharges = 0;
+  S.terraformBuys = 0;
+  S.terraformHighlandsUsed = 0;
+  S.terraformMode = null;
   S.boardVersion++;
   S.phase = 'PLACE';
   S.endless = false;
@@ -112,7 +139,7 @@ export function initGame(S: GameState, diffIdx = S.diff): void {
   S.lives = ECO.startLives;
   S.gold = ECO.startGold;
   S.earnedGold = 0;
-  S.miners = 1;
+  S.miners = guardian === 'prospector' ? 2 : 1;
   S.minerEffLv = 0;
   S.qLv = 1;
   S.risk = 0;
@@ -130,7 +157,7 @@ export function initGame(S: GameState, diffIdx = S.diff): void {
   S.directForgeBuys = { 2: 0, 3: 0 };
   S.forgeMode = null;
   S.tech = { dmg: 0, spd: 0, crit: 0, healBuys: 0 };
-  S.spellCd = { overdrive: 0, orbital: 0 };
+  S.spellCd = { overdrive: 0, orbital: 0, singularity: 0 };
   S.overdriveT = 0;
   S.activeBpId = prevBp;
   S.previewBpId = null;
@@ -161,10 +188,13 @@ export function initGame(S: GameState, diffIdx = S.diff): void {
 
   syncQuarryDrones(S);
   newRoundSlots(S);
+  if (S.route) S.maxSteps = S.route.steps;
   refreshAuras(S);
   syncCombatDrones(S);
   computeCoachAdvice(S);
-  pushToast(S, `已开启【${ECO.diff[S.diff].name}】战局！按 A 可一键按蓝图摆阵`, 'good');
+  const gTag = guardian !== 'none' ? ` · ${GUARDIANS[guardian].icon}${GUARDIANS[guardian].name}` : '';
+  const mDef = MAPS[S.mapId];
+  pushToast(S, `已开启【${mDef.icon}${mDef.name} · ${ECO.diff[S.diff].name}${gTag}】战局！按 A 可一键摆阵`, 'good');
 }
 
 export function canUndo(S: GameState): boolean {
@@ -208,6 +238,14 @@ export function undoAllPlaced(S: GameState): boolean {
 
 export function placeAt(S: GameState, c: number, silent = false): boolean {
   if (S.forgeMode) {
+    if (S.run.guardian === 'sovereign' && keptGems(S).length >= SOVEREIGN_TOWER_CAP) {
+      if (!silent) {
+        Sound.invalid();
+        pushToast(S, `万象主宰已达 ${SOVEREIGN_TOWER_CAP} 座晶塔上限，请先融合或拆除！`, 'bad');
+      }
+      S.forgeMode = null;
+      return false;
+    }
     const pv = previewCell(S, c, true);
     if (!pv?.ok) {
       if (!silent) {
@@ -288,7 +326,8 @@ export function placeAt(S: GameState, c: number, silent = false): boolean {
 
 export function autoPlaceBlueprint(S: GameState): boolean {
   if (S.phase !== 'PLACE' || S.forgeMode) return false;
-  const bp = S.activeBpId ? BLUEPRINTS[S.activeBpId] : null;
+  const waySet = stateWaySet(S);
+  const bp = S.activeBpId && MAPS[S.mapId]?.classicBlueprints ? BLUEPRINTS[S.activeBpId] : null;
   const unplaced = S.slots
     .map((sl, i) => ({
       i,
@@ -321,13 +360,28 @@ export function autoPlaceBlueprint(S: GameState): boolean {
     if (bp) {
       const hRange = ELEMENTS[h.elem].range + QUAL[h.q].rangeAdd;
       if (isBest) {
+        // Priority 0: Astral Highland tile that covers the route (gives +1.5 range & +22% dmg!)
+        let bestHlCov = 0;
+        for (let c = 0; c < CELLS; c++) {
+          if (S.terrain[c] !== 'highland' || S.cells[c]?.type === 'GEM') continue;
+          const pv = previewCell(S, c);
+          if (pv?.ok && pv.route) {
+            const cov = cellCoverage(c, hRange + 1.5, pv.route);
+            if (cov > bestHlCov) {
+              bestHlCov = cov;
+              targetCell = c;
+            }
+          }
+        }
         // First pass: prime tower slot that covers the current route
-        for (const tc of bp.towerOrder) {
-          if (S.cells[tc]?.type !== 'GEM') {
-            const pv = previewCell(S, tc);
-            if (pv?.ok && pv.route && cellCoverage(tc, hRange, pv.route) > 0) {
-              targetCell = tc;
-              break;
+        if (targetCell < 0) {
+          for (const tc of bp.towerOrder) {
+            if (S.cells[tc]?.type !== 'GEM') {
+              const pv = previewCell(S, tc);
+              if (pv?.ok && pv.route && cellCoverage(tc, hRange, pv.route) > 0) {
+                targetCell = tc;
+                break;
+              }
             }
           }
         }
@@ -393,12 +447,13 @@ export function autoPlaceBlueprint(S: GameState): boolean {
     if (targetCell < 0) {
       let bestScore = -1e9;
       for (let c = 0; c < CELLS; c++) {
-        if (WAY_SET.has(c) || S.cells[c]?.type === 'GEM') continue;
+        if (waySet.has(c) || S.cells[c]?.type === 'GEM') continue;
         const pv = previewCell(S, c);
         if (!pv?.ok || !pv.route) continue;
         const delta = S.route ? pv.route.steps - S.route.steps : 0;
         const cov = cellCoverage(c, ELEMENTS[h.elem].range + QUAL[h.q].rangeAdd, pv.route);
-        const sc = isBest ? cov * 2 + delta : delta * 3 + cov * 0.5 - (pv.overWall ? 20 : 0);
+        const hlBonus = isBest && S.terrain[c] === 'highland' ? 28 : 0;
+        const sc = isBest ? cov * 2 + delta + hlBonus : delta * 3 + cov * 0.5 - (pv.overWall ? 20 : 0);
         if (sc > bestScore) {
           bestScore = sc;
           targetCell = c;
@@ -416,6 +471,7 @@ export function autoPlaceBlueprint(S: GameState): boolean {
       let emptyLeft = 0;
       let conflicts = 0;
       for (const c of bp.order) {
+        if (S.terrain[c] === 'rift') continue;
         const cell = S.cells[c];
         if (cell === null) emptyLeft++;
         else if (cell.type === 'GEM' && !cell.cand && !bp.towerSet.has(c)) conflicts++;
@@ -437,7 +493,7 @@ export function autoPlaceBlueprint(S: GameState): boolean {
 
 export function rerollHand(S: GameState): boolean {
   if (S.phase !== 'PLACE' || S.forgeMode) return false;
-  const cost = ECO.rerollCost(S.waveRerolls);
+  const cost = effectiveRerollCost(S);
   if (S.gold < cost) {
     Sound.invalid();
     pushToast(S, `灵金不足！重铸需要 ${fmtNum(cost)}g`, 'bad');
@@ -458,13 +514,40 @@ export function rerollHand(S: GameState): boolean {
   return true;
 }
 
+export function discardAllCandidates(S: GameState): boolean {
+  if (S.phase !== 'PICK') return false;
+  const cands = candGems(S);
+  for (const o of cands) {
+    S.cells[o.c] = { type: 'WALL', c: o.c, elem: o.elem ?? undefined };
+  }
+  S.phase = 'READY';
+  S.undoSnap = null;
+  S.selectedCell = -1;
+  reroute(S);
+  refreshAuras(S);
+  syncCombatDrones(S);
+  computeCoachAdvice(S);
+  Sound.chisel();
+  pushToast(S, `已将本波 ${cands.length} 颗候选原石全部化为迷宫石墙`);
+  return true;
+}
+
 export function pickCandidate(S: GameState, g: GemCell, comboMode = false): boolean {
   if (S.phase !== 'PICK' || !g.cand) return false;
+  if (S.run.guardian === 'sovereign' && keptGems(S).length >= SOVEREIGN_TOWER_CAP) {
+    Sound.invalid();
+    pushToast(
+      S,
+      `万象主宰已达 ${SOVEREIGN_TOWER_CAP} 座晶塔上限！请先融合神塔、拆除旧塔，或点击「全化为墙」`,
+      'bad',
+    );
+    return false;
+  }
   const up = comboMode ? comboSteps(S, g) : 0;
   const cands = candGems(S);
   for (const o of cands) {
     if (o.id === g.id) continue;
-    S.cells[o.c] = { type: 'WALL', c: o.c };
+    S.cells[o.c] = { type: 'WALL', c: o.c, elem: o.elem ?? undefined };
   }
   g.cand = false;
   g.slot = -1;
@@ -477,6 +560,9 @@ export function pickCandidate(S: GameState, g: GemCell, comboMode = false): bool
     } else {
       g.q = 3;
       g.star += nextQ - 3;
+    }
+    if (S.run.guardian === 'alchemist') {
+      g.star += 1;
     }
     Sound.combine(up);
     spawnRing(S, gxOf(g.c) + 0.5, gyOf(g.c) + 0.5, '#ffe285', 2.4, 0.55);
@@ -491,11 +577,15 @@ export function pickCandidate(S: GameState, g: GemCell, comboMode = false): bool
       maxLife: 1.15,
       big: true,
     });
-    pushToast(S, `触发${up >= 2 ? '三连' : '双连'}直合！进阶为【${gemStat(S, g).name}】`, 'good');
+    pushToast(
+      S,
+      `触发${up >= 2 ? '三连' : '双连'}直合${S.run.guardian === 'alchemist' ? '（炼金赌圣额外 +1★）' : ''}！进阶为【${gemStat(S, g).name}】`,
+      'good',
+    );
   } else {
     Sound.keep();
     spawnRing(S, gxOf(g.c) + 0.5, gyOf(g.c) + 0.5, ELEMENTS[g.elem!].hex, 1.5, 0.4);
-    pushToast(S, `已保留【${gemStat(S, g).name}】，其余 4 颗化为玄武岩迷宫墙`);
+    pushToast(S, `已保留【${gemStat(S, g).name}】，其余 ${cands.length - 1} 颗化为玄武岩迷宫墙`);
   }
 
   S.phase = 'READY';
@@ -567,18 +657,22 @@ export function fuseSpecial(
 
   for (const g of m.gems) {
     if (g.id !== anchor.id) {
-      S.cells[g.c] = { type: 'WALL', c: g.c };
+      S.cells[g.c] = { type: 'WALL', c: g.c, elem: g.elem ?? undefined };
     }
   }
 
   if (usedCand && S.phase === 'PICK') {
     for (const cg of candGems(S)) {
       if (cg.id !== anchor.id && !m.gems.some(x => x.id === cg.id)) {
-        S.cells[cg.c] = { type: 'WALL', c: cg.c };
+        S.cells[cg.c] = { type: 'WALL', c: cg.c, elem: cg.elem ?? undefined };
       }
     }
     S.phase = 'READY';
     S.undoSnap = null;
+  }
+
+  if (S.run.ranks.salvage > 0 && sumKills > 0) {
+    S.run.salvageSouls += Math.max(1, Math.round(sumKills * 0.15));
   }
 
   const existing = keptGems(S).find((g) => g.specId === sp.id);
@@ -747,6 +841,11 @@ export function ascendBaseGem(S: GameState, g: GemCell): boolean {
 }
 
 export function armDirectForge(S: GameState, elem: ElementId, q: number): boolean {
+  if (S.run.guardian === 'alchemist') {
+    Sound.invalid();
+    pushToast(S, '炼金赌圣禁用定向铸晶！请善用半价重铸与 6 牌直合', 'bad');
+    return false;
+  }
   if (S.forgeMode && S.forgeMode.elem === elem && S.forgeMode.q === q) {
     S.forgeMode = null;
     computeCoachAdvice(S);
@@ -758,6 +857,8 @@ export function armDirectForge(S: GameState, elem: ElementId, q: number): boolea
     pushToast(S, `灵金不足！定向铸晶需 ${fmtNum(cost)}g`, 'bad');
     return false;
   }
+  S.swapMode = -1;
+  S.terraformMode = null;
   S.forgePickElem = elem;
   S.forgeMode = { elem, q, cost };
   Sound.coin();
@@ -794,8 +895,12 @@ export function demolishGem(S: GameState, g: GemCell): boolean {
   }
   const refund = sellRefund(g);
   S.gold += refund;
-  S.cells[g.c] = { type: 'WALL', c: g.c };
+  if (S.run.ranks.salvage > 0 && g.kills > 0) {
+    S.run.salvageSouls += Math.max(1, Math.round(g.kills * 0.15));
+  }
+  S.cells[g.c] = { type: 'WALL', c: g.c, elem: g.elem ?? undefined };
   S.confirmDemolishId = null;
+  if (S.swapMode === g.c) S.swapMode = -1;
   Sound.chisel();
   const ax = gxOf(g.c) + 0.5;
   const ay = gyOf(g.c) + 0.5;
@@ -826,19 +931,291 @@ export function excavateWall(S: GameState, c: number): boolean {
     pushToast(S, '战斗中禁止凿墙改变路径！', 'bad');
     return false;
   }
-  if (S.gold < ECO.excavateCost) {
+  const cost = effectiveExcavateCost(S);
+  if (S.gold < cost) {
     Sound.invalid();
-    pushToast(S, `灵金不足！凿墙需要 ${ECO.excavateCost}g`, 'bad');
+    pushToast(S, `灵金不足！凿墙需要 ${cost}g`, 'bad');
     return false;
   }
-  S.gold -= ECO.excavateCost;
+  S.gold -= cost;
   S.cells[c] = null;
   S.selectedCell = -1;
+  if (S.swapMode === c) S.swapMode = -1;
   Sound.chisel();
   spawnShards(S, gxOf(c) + 0.5, gyOf(c) + 0.5, 0.35, '#8b92a6', 10);
   reroute(S);
   computeCoachAdvice(S);
-  pushToast(S, `已凿除 ${coordLabel(c)} 玄武岩墙（消耗 ${ECO.excavateCost}g）`);
+  pushToast(S, `已凿除 ${coordLabel(c)} 玄武岩墙${cost > 0 ? `（消耗 ${cost}g）` : '（筑城大匠免费）'}`);
+  return true;
+}
+
+function isSwappableCell(S: GameState, c: number): boolean {
+  if (c < 0 || c >= CELLS) return false;
+  const cell = S.cells[c];
+  if (!cell) return false;
+  if (cell.type === 'GEM' && cell.cand) return false;
+  return true;
+}
+
+export function armSwap(S: GameState, c: number): boolean {
+  if (S.swapMode === c) {
+    S.swapMode = -1;
+    computeCoachAdvice(S);
+    return true;
+  }
+  if (S.swapCharges <= 0) {
+    Sound.invalid();
+    pushToast(S, '相位换位次数不足！可在灵金商店购买或每 5 波自动获得', 'bad');
+    return false;
+  }
+  if (!isSwappableCell(S, c)) {
+    Sound.invalid();
+    pushToast(S, '仅可对已保留晶塔或石墙使用相位换位', 'bad');
+    return false;
+  }
+  S.forgeMode = null;
+  S.terraformMode = null;
+  S.swapMode = c;
+  S.selectedCell = c;
+  Sound.coin();
+  computeCoachAdvice(S);
+  pushToast(S, `相位换位已就绪：点击任意另一座晶塔或石墙互换位置（不改变路径）`, 'good');
+  return true;
+}
+
+export function executeSwap(S: GameState, cellA: number, cellB: number): boolean {
+  if (S.swapCharges <= 0 || cellA === cellB) {
+    S.swapMode = -1;
+    return false;
+  }
+  if (!isSwappableCell(S, cellA) || !isSwappableCell(S, cellB)) {
+    Sound.invalid();
+    pushToast(S, '相位换位目标必须是已保留的晶塔或石墙（保证路径不断）', 'bad');
+    return false;
+  }
+  const a = S.cells[cellA]!;
+  const b = S.cells[cellB]!;
+  a.c = cellB;
+  b.c = cellA;
+  S.cells[cellA] = b;
+  S.cells[cellB] = a;
+  if (a.type === 'GEM') a.dropAnim = 0.85;
+  if (b.type === 'GEM') b.dropAnim = 0.85;
+  S.swapCharges--;
+  S.swapMode = -1;
+  S.selectedCell = cellB;
+  S.boardVersion++;
+  refreshAuras(S);
+  syncCombatDrones(S);
+  computeCoachAdvice(S);
+
+  const ax = gxOf(cellA) + 0.5;
+  const ay = gyOf(cellA) + 0.5;
+  const bx = gxOf(cellB) + 0.5;
+  const by = gyOf(cellB) + 0.5;
+  Sound.upgrade();
+  spawnRing(S, ax, ay, '#7aefff', 1.8, 0.45);
+  spawnRing(S, bx, by, '#ffe082', 1.8, 0.45);
+  spawnBeam(S, {
+    x1: ax,
+    y1: ay,
+    z1: 0.9,
+    x2: bx,
+    y2: by,
+    z2: 0.9,
+    col: '#7aefff',
+    core: '#ffffff',
+    w: 2.6,
+    life: 0.35,
+    maxLife: 0.35,
+  });
+  S.floats.push({
+    x: bx,
+    y: by,
+    z: 1.35,
+    text: '⇄ 相位换位!',
+    col: '#8ef5ff',
+    life: 0.95,
+    maxLife: 0.95,
+    big: true,
+  });
+  pushToast(S, `⇄ 已互换 ${coordLabel(cellA)} 与 ${coordLabel(cellB)}（剩余换位 ${S.swapCharges} 次）`, 'good');
+  return true;
+}
+
+export function buySwapCharge(S: GameState): boolean {
+  const cost = swapBuyCost(S.swapBuys);
+  if (S.gold < cost) {
+    Sound.invalid();
+    pushToast(S, `灵金不足！购买相位换位需 ${fmtNum(cost)}g`, 'bad');
+    return false;
+  }
+  S.gold -= cost;
+  S.swapBuys++;
+  S.swapCharges++;
+  S.boardVersion++;
+  Sound.coin();
+  pushToast(S, `购得 1 次相位换位（当前 ${S.swapCharges} 次）`, 'good');
+  return true;
+}
+
+export function selectContract(S: GameState, id: ContractId): boolean {
+  if (S.phase === 'COMBAT' || S.phase === 'VICTORY' || S.phase === 'DEFEAT') {
+    Sound.invalid();
+    pushToast(S, '仅在开战前可调整波次赏金契约', 'bad');
+    return false;
+  }
+  if (id === 'none' || S.run.contract === id) {
+    S.run.contract = 'none';
+    Sound.coin();
+    pushToast(S, '已取消本波赏金契约，恢复常规出兵');
+    return true;
+  }
+  if (S.run.contractCds[id] > 0) {
+    Sound.invalid();
+    pushToast(S, `【${CONTRACTS[id].name}】冷却中（还需 ${S.run.contractCds[id]} 波）`, 'bad');
+    return false;
+  }
+  S.run.contract = id;
+  Sound.upgrade();
+  pushToast(S, `已签下契约【${CONTRACTS[id].icon}${CONTRACTS[id].name}】：${CONTRACTS[id].challenge} → ${CONTRACTS[id].reward}`, 'good');
+  return true;
+}
+
+export function buyTerraformCharge(S: GameState): boolean {
+  const cost = terraformBuyCost(S.terraformBuys);
+  if (S.gold < cost) {
+    Sound.invalid();
+    pushToast(S, `灵金不足！购买星界地脉令需 ${fmtNum(cost)}g`, 'bad');
+    return false;
+  }
+  S.gold -= cost;
+  S.terraformBuys++;
+  S.terraformCharges++;
+  S.boardVersion++;
+  Sound.coin();
+  pushToast(S, `购得 1 枚星界地脉令（当前 ${S.terraformCharges} 枚，可升起高台或净化裂隙）`, 'good');
+  return true;
+}
+
+export function armTerraform(S: GameState, mode: TerraformMode): boolean {
+  if (S.terraformMode === mode) {
+    S.terraformMode = null;
+    computeCoachAdvice(S);
+    return true;
+  }
+  if (S.terraformCharges <= 0) {
+    Sound.invalid();
+    pushToast(S, '星界地脉令不足！可在灵金商店购买（第 8 / 15 波也会免费获赠）', 'bad');
+    return false;
+  }
+  if (mode === 'raise_highland' && S.terraformHighlandsUsed >= MAX_TERRAFORM_HIGHLANDS) {
+    Sound.invalid();
+    pushToast(S, `本局最多人工升起 ${MAX_TERRAFORM_HIGHLANDS} 座星辉高台！`, 'bad');
+    return false;
+  }
+  if (mode === 'seal_rift') {
+    if (S.phase === 'COMBAT') {
+      Sound.invalid();
+      pushToast(S, '战斗中禁止净化裂隙改变路径！请在开战前使用', 'bad');
+      return false;
+    }
+    if (countTerrain(S.terrain, 'rift') <= 0) {
+      Sound.invalid();
+      pushToast(S, '棋盘上已无虚空裂隙可净化', 'bad');
+      return false;
+    }
+  }
+  S.forgeMode = null;
+  S.swapMode = -1;
+  S.terraformMode = mode;
+  Sound.coin();
+  computeCoachAdvice(S);
+  pushToast(
+    S,
+    mode === 'raise_highland'
+      ? '星界地形改造就绪：点击任意普通格（含已建晶塔下方）升起星辉高台！'
+      : '裂隙净化就绪：点击紫色虚空裂隙将其化为 +45% 灵金的晶脉聚能区！',
+    'good',
+  );
+  return true;
+}
+
+export function executeTerraform(S: GameState, cell: number): boolean {
+  const mode = S.terraformMode;
+  if (!mode || S.terraformCharges <= 0 || cell < 0 || cell >= CELLS) {
+    S.terraformMode = null;
+    return false;
+  }
+  const ax = gxOf(cell) + 0.5;
+  const ay = gyOf(cell) + 0.5;
+  if (mode === 'raise_highland') {
+    if (S.terraformHighlandsUsed >= MAX_TERRAFORM_HIGHLANDS) {
+      S.terraformMode = null;
+      return false;
+    }
+    if (stateWaySet(S).has(cell) || S.terrain[cell] !== null) {
+      Sound.invalid();
+      pushToast(S, '仅可将非路径点的普通平地（或塔/墙下方）升起为星辉高台', 'bad');
+      return false;
+    }
+    S.terrain[cell] = 'highland';
+    S.terraformHighlandsUsed++;
+    S.terraformCharges--;
+    S.terraformMode = null;
+    const occ = S.cells[cell];
+    if (occ?.type === 'GEM') occ.dropAnim = 0.85;
+    S.boardVersion++;
+    refreshAuras(S);
+    computeCoachAdvice(S);
+    Sound.starUp();
+    spawnRing(S, ax, ay, '#7ce8ff', 2.2, 0.55);
+    spawnShards(S, ax, ay, 0.7, '#9bf5ff', 16);
+    S.floats.push({
+      x: ax,
+      y: ay,
+      z: 1.4,
+      text: '✦ 升起星辉高台!',
+      col: '#8ef5ff',
+      life: 1.05,
+      maxLife: 1.05,
+      big: true,
+    });
+    pushToast(S, `✦ 已在 ${coordLabel(cell)} 升起星辉高台（+1.5 射程 / +22% 伤害）`, 'good');
+    return true;
+  }
+
+  if (S.phase === 'COMBAT') {
+    Sound.invalid();
+    S.terraformMode = null;
+    pushToast(S, '战斗中禁止净化裂隙改变路径！', 'bad');
+    return false;
+  }
+  if (S.terrain[cell] !== 'rift') {
+    Sound.invalid();
+    pushToast(S, '请点击紫色虚空裂隙进行净化', 'bad');
+    return false;
+  }
+  S.terrain[cell] = 'leyline';
+  S.terraformCharges--;
+  S.terraformMode = null;
+  reroute(S);
+  refreshAuras(S);
+  computeCoachAdvice(S);
+  Sound.starUp();
+  spawnRing(S, ax, ay, '#5ef2a8', 2.4, 0.55);
+  spawnShards(S, ax, ay, 0.7, '#7effc4', 18);
+  S.floats.push({
+    x: ax,
+    y: ay,
+    z: 1.4,
+    text: '◈ 裂隙净化·晶脉!',
+    col: '#79f2c8',
+    life: 1.1,
+    maxLife: 1.1,
+    big: true,
+  });
+  pushToast(S, `◈ 已净化 ${coordLabel(cell)} 虚空裂隙并转化为晶脉聚能区（+45% 击杀灵金）`, 'good');
   return true;
 }
 
@@ -1024,6 +1401,69 @@ export function castOrbitalStrike(S: GameState): boolean {
   return true;
 }
 
+export function castSingularity(S: GameState): boolean {
+  if (S.phase !== 'COMBAT') {
+    pushToast(S, '仅在战斗波次中可开启时空奇点', 'bad');
+    return false;
+  }
+  if (S.spellCd.singularity > 0) {
+    Sound.invalid();
+    return false;
+  }
+  const cfg = ECO.spells.singularity;
+  if (S.gold < cfg.cost) {
+    Sound.invalid();
+    pushToast(S, `灵金不足！时空奇点需 ${cfg.cost}g`, 'bad');
+    return false;
+  }
+  const living = S.enemies.filter(e => !e.dead);
+  if (!living.length) {
+    Sound.invalid();
+    pushToast(S, '当前场上暂无敌军目标', 'bad');
+    return false;
+  }
+  // Lock onto the leading boss or furthest-progressed enemy cluster
+  const boss = living.find(e => e.isBoss);
+  const anchor = boss || [...living].sort((a, b) => a.left - b.left)[0];
+  S.gold -= cfg.cost;
+  S.spellCd.singularity = cfg.cd;
+  S.shake = Math.max(S.shake, 7);
+  S.flashCol = '#b97aff';
+  S.flashAlpha = 0.28;
+  Sound.mirrorBoom();
+
+  const teamDps = keptGems(S).reduce((acc, g) => acc + gemStat(S, g).dps, 0);
+  S.zones.push({
+    kind: 'oblivion',
+    x: anchor.x,
+    y: anchor.y,
+    r: cfg.rad,
+    life: cfg.dur,
+    maxLife: cfg.dur,
+    slow: 0.45,
+    amp: 0.25,
+    pull: true,
+    reactionEcho: true,
+    dps: Math.max(90 * S.wave, teamDps * 0.35),
+    implosion: Math.max(260 * S.wave, teamDps * 1.15),
+    tower: null,
+  });
+  spawnRing(S, anchor.x, anchor.y, '#c98aff', cfg.rad, 0.55);
+  spawnPillar(S, anchor.x, anchor.y, '#d69eff', 1.6, 0.6);
+  S.floats.push({
+    x: anchor.x,
+    y: anchor.y,
+    z: 1.5,
+    text: '🌀 时空奇点!',
+    col: '#e0b0ff',
+    life: 1.1,
+    maxLife: 1.1,
+    big: true,
+  });
+  pushToast(S, '🌀 时空奇点展开！牵引敌军、施加 25% 易伤并放大元素反应！', 'good');
+  return true;
+}
+
 export function startWave(S: GameState): boolean {
   if (S.phase !== 'READY' || S.run.offers.length) return false;
   captureWaveStart(S);
@@ -1031,23 +1471,39 @@ export function startWave(S: GameState): boolean {
   S.report.wave = S.wave;
   const rule = ruleFor(S);
   const w = getWaveSpec(S.wave);
-  const diffM = ECO.diff[S.diff].hpMult;
+  const contract = S.run.contract;
+  const diffM = ECO.diff[S.diff].hpMult * (S.run.guardian === 'prospector' ? 1.15 : 1);
   const riskM = ECO.risks[S.risk].hpMult;
   const riskSpdM = S.risk === 2 ? 1.15 : S.risk === 1 ? 1.05 : 1.0;
   const goldM = ECO.risks[S.risk].goldMult * rule.gold * (1 + S.run.ranks.harvest * 0.15);
 
-  const trait = invasion(S);
+  const contractSpdM = contract === 'haste_bounty' ? 1.25 : 1;
+  const contractArmorAdd = contract === 'iron_trial' ? 14 : 0;
+  const contractHpM = contract === 'swarm_surge' ? 0.85 : 1;
+  const unitCount = contract === 'swarm_surge' ? Math.round(w.count * 1.4) : w.count;
+  const unitGap = contract === 'swarm_surge' ? w.gap * 0.78 : w.gap;
+
+  const baseTrait = invasion(S);
+  const fallbackTraits: Trait[] = ['veil', 'rush', 'ward', 'thorns'];
+  const contractTrait: Trait | null =
+    contract === 'elite_hunt'
+      ? baseTrait || fallbackTraits[(S.run.seed + S.wave) % fallbackTraits.length]
+      : baseTrait;
+
   const q: SpawnSpec[] = [];
-  for (let i = 0; i < w.count; i++) {
-    const elite = trait && i % (S.endless ? 5 : 8) === 2;
+  for (let i = 0; i < unitCount; i++) {
+    const elite =
+      contract === 'elite_hunt'
+        ? !!contractTrait && i % 4 === 1
+        : !!baseTrait && i % (S.endless ? 5 : 8) === 2;
     q.push({
-      trait: elite ? trait : undefined,
-      t: i * w.gap,
+      trait: elite ? contractTrait || undefined : undefined,
+      t: i * unitGap,
       kind: w.kind,
       name: w.name,
-      hp: Math.round(w.hp * diffM * riskM * (elite ? 1.45 : 1)),
-      armor: w.armor + rule.armor,
-      speed: w.speed * rule.speed * riskSpdM,
+      hp: Math.round(w.hp * diffM * riskM * contractHpM * (elite ? 1.45 : 1)),
+      armor: w.armor + rule.armor + contractArmorAdd,
+      speed: w.speed * rule.speed * riskSpdM * contractSpdM,
       bounty: Math.max(1, Math.round(w.bounty * goldM)),
       leak: elite ? 2 : 1,
       fly: !!w.fly,
@@ -1059,13 +1515,16 @@ export function startWave(S: GameState): boolean {
     const bc = w.bossCount || 1;
     for (let i = 0; i < bc; i++) {
       q.push({
-        t: w.count * w.gap + 0.9 + i * 2.2,
+        t: unitCount * unitGap + 0.9 + i * 2.2,
         kind: 'boss',
         name: w.boss.name,
-        hp: Math.round(w.boss.hp * diffM * riskM),
-        armor: w.boss.armor + rule.armor,
+        hp: Math.round(w.boss.hp * diffM * riskM * contractHpM),
+        armor: w.boss.armor + rule.armor + contractArmorAdd,
         // Long late-game mazes should delay a siege, not trivialise it.
-        speed: w.boss.speed * rule.speed * riskSpdM + (S.endless ? Math.min(10, (S.route?.steps ?? 74) / 65) : 0),
+        speed:
+          (w.boss.speed * rule.speed * riskSpdM +
+            (S.endless ? Math.min(10, (S.route?.steps ?? 74) / 65) : 0)) *
+          contractSpdM,
         bounty: Math.max(10, Math.round(w.boss.bounty * goldM)),
         leak: w.boss.leak,
         fly: false,
@@ -1076,18 +1535,25 @@ export function startWave(S: GameState): boolean {
   }
   q.sort((a, b) => a.t - b.t);
 
-  for (const g of allGems(S)) g.waveDmg = 0;
+  for (const g of allGems(S)) {
+    g.waveDmg = 0;
+    g.focusTargetId = undefined;
+    g.focusStacks = 0;
+    g.suppressedT = 0;
+  }
   S.queue = q;
   S.enemies = [];
   S.combatTime = 0;
   S.phase = 'COMBAT';
   S.forgeMode = null;
+  S.terraformMode = null;
   S.confirmDemolishId = null;
   Sound.wave(!!w.boss, !!w.fly);
   computeCoachAdvice(S);
+  const cTag = contract !== 'none' ? ` · 契约【${CONTRACTS[contract].name}】生效` : '';
   pushToast(
     S,
-    `第 ${S.wave} 波【${w.name}】来袭！${w.boss ? '⚠️ 首领降临，全力迎战！' : w.fly ? '🪽 飞行波次，注意防空！' : ''}`,
+    `第 ${S.wave} 波【${w.name}】来袭${cTag}！${w.boss ? '⚠️ 首领降临，全力迎战！' : w.fly ? '🪽 飞行波次，注意防空！' : ''}`,
     w.boss ? 'bad' : '',
   );
   return true;

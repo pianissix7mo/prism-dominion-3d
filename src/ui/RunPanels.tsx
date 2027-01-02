@@ -1,13 +1,29 @@
 import { useEffect, useRef } from 'react';
 import { coordLabel, fmtNum } from '../data/constants';
+import { GUARDIANS } from '../sim/guardians';
 import { gemStat, type GameState, type GemCell } from '../sim/state';
 import {
-  blessingIds, blessings, chooseBlessing, damageRows, evolve, paths, pathIds, ruleFor,
+  blessingIds, blessings, chooseBlessing, damageRows, evolve, isRelicBlessing, paths, pathIds, ruleFor,
+  type Blessing,
 } from '../sim/progression';
 import { GemSvgIcon } from './icons';
 
 type Props = { S: GameState; sync: () => void };
 const colors = ['#ffda83', '#73e7ff', '#cdacff'];
+const BLESSING_ICONS: Record<Blessing, string> = {
+  power: '☀',
+  haste: 'ϟ',
+  reach: '✧',
+  quarry: '⛏',
+  hunter: '♛',
+  harvest: '✦',
+  ascetic: '⚖',
+  labyrinth: '⛩',
+  elem_wall: '◈',
+  catalyst: '⚛',
+  salvage: '♻',
+  prism_echo: '⟡',
+};
 
 export function BlessingDraft({ S, sync }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -19,25 +35,40 @@ export function BlessingDraft({ S, sync }: Props) {
   return (
     <dialog ref={ref} className="draft" aria-labelledby="draft-title" onCancel={e => e.preventDefault()}>
       <div className="text-[#ffe599] text-xs tracking-widest">第 {S.phase === 'VICTORY' ? 20 : S.wave - 1} 波已守住</div>
-      <h2 id="draft-title" className="text-2xl font-bold mt-2">选择一项祝福</h2>
-      <p className="text-xs text-[#b9c7e2] mt-2 mb-6">持续到本局结束 · 相同祝福可以叠加</p>
+      <h2 id="draft-title" className="text-2xl font-bold mt-2">选择一项圣坛祝福</h2>
+      <p className="text-xs text-[#b9c7e2] mt-2 mb-6">持续到本局结束 · 每次必含至少 1 件规则改写圣物</p>
       <div className="grid gap-3 sm:grid-cols-3">
-        {S.run.offers.map((id, index) => (
-          <button
-            key={id}
-            style={{ color: colors[index] }}
-            onClick={() => {
-              if (chooseBlessing(S, id)) sync();
-            }}
-          >
-            <span aria-hidden="true" className="text-3xl">
-              {{ power: '☀', haste: 'ϟ', reach: '✧', quarry: '⛏', hunter: '♛', harvest: '✦' }[id]}
-            </span>
-            <strong className="text-lg">{blessings[id][0]}</strong>
-            <span className="text-sm text-white">{blessings[id][1]}</span>
-            <span className="text-xs opacity-80">第 {S.run.ranks[id] + 1} 层</span>
-          </button>
-        ))}
+        {S.run.offers.map((id, index) => {
+          const relic = isRelicBlessing(id);
+          return (
+            <button
+              key={id}
+              style={{
+                color: relic ? '#e6c2ff' : colors[index],
+                borderColor: relic ? 'rgba(212,158,255,0.65)' : undefined,
+              }}
+              onClick={() => {
+                if (chooseBlessing(S, id)) sync();
+              }}
+            >
+              <span
+                className="text-[10px] font-bold px-2 py-0.5 rounded-full"
+                style={{
+                  background: relic ? 'rgba(176,102,255,0.24)' : 'rgba(240,201,110,0.16)',
+                  color: relic ? '#e8c4ff' : '#ffe599',
+                }}
+              >
+                {relic ? '✦ 法则圣物' : '星辉祝福'}
+              </span>
+              <span aria-hidden="true" className="text-3xl">
+                {BLESSING_ICONS[id]}
+              </span>
+              <strong className="text-lg">{blessings[id][0]}</strong>
+              <span className="text-sm text-white leading-snug">{blessings[id][1]}</span>
+              <span className="text-xs opacity-80">第 {S.run.ranks[id] + 1} 层</span>
+            </button>
+          );
+        })}
       </div>
     </dialog>
   );
@@ -98,35 +129,85 @@ export function RunIntel({ S, sync }: Props) {
   const rule = ruleFor(S);
   const active = blessingIds.filter(id => S.run.ranks[id]);
   const rows = damageRows(S);
+  const guard = GUARDIANS[S.run.guardian];
+  const rc = S.report.reactionCounts;
   return (
     <>
       <div className="run-card">
-        <b>{S.endless ? '无尽法则 · ' + rule.name : '本局祝福'}</b>
+        <div className="flex items-center justify-between gap-2">
+          <b>{S.endless ? '无尽法则 · ' + rule.name : '本局守护与圣物'}</b>
+          <span
+            className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#1b2744]"
+            style={{ color: guard.col }}
+            title={`${guard.perk} / ${guard.tradeoff}`}
+          >
+            {guard.icon} {guard.name}
+          </span>
+        </div>
+        {S.run.guardian !== 'none' && (
+          <div className="text-[10px] text-[#b9c7e2] mt-1 leading-snug">
+            <span className="text-[#79f2c8]">增益：</span>{guard.perk}
+            <br />
+            <span className="text-[#ff9aa8]">代价：</span>{guard.tradeoff}
+          </div>
+        )}
         {S.endless && (
           <p>
             {rule.detail} · W{(Math.floor(S.wave / 25) + 1) * 25} 更替
           </p>
         )}
-        <div className="flex flex-wrap gap-1 mt-1">
-          {active.map((id) => (
-            <span key={id} className="rounded bg-[#222f50] px-2 py-1 text-[#ffdf91]" title={blessings[id][1]}>
-              {blessings[id][0]} ×{S.run.ranks[id]}
+        <div className="flex flex-wrap gap-1 mt-1.5">
+          {active.map((id) => {
+            const relic = isRelicBlessing(id);
+            return (
+              <span
+                key={id}
+                className="rounded px-2 py-0.5 text-[11px]"
+                style={{
+                  background: relic ? '#2c1e4a' : '#222f50',
+                  color: relic ? '#e6c2ff' : '#ffdf91',
+                }}
+                title={blessings[id][1]}
+              >
+                {BLESSING_ICONS[id]} {blessings[id][0]} ×{S.run.ranks[id]}
+              </span>
+            );
+          })}
+          {S.run.salvageSouls > 0 && (
+            <span className="rounded bg-[#1a3330] px-2 py-0.5 text-[11px] text-[#79f2c8]">
+              ♻ 借壳英魂 {S.run.salvageSouls} (+{Math.min(90, Math.floor(S.run.salvageSouls / 10) * 3 * Math.max(1, S.run.ranks.salvage))}%)
             </span>
-          ))}
-          {!active.length && '每守住 5 波，选择一项祝福'}
+          )}
+          {S.run.contractWins > 0 && (
+            <span className="rounded bg-[#2b1f42] px-2 py-0.5 text-[11px] text-[#e0b8ff]">
+              📜 契约完成 ×{S.run.contractWins}
+              {S.run.contractDmgBonus > 0 ? ` (战勋+${S.run.contractDmgBonus * 2}%伤)` : ''}
+            </span>
+          )}
+          {!active.length && <span className="text-[#9aa7c4]">每守住 5 波，选择一项祝福或法则圣物</span>}
         </div>
       </div>
       <div className="run-card">
-        <b>{S.report.wave ? 'W' + S.report.wave : '本波'} · 晶塔输出</b>
+        <b>{S.report.wave ? 'W' + S.report.wave : '本波'} · 晶塔输出与元素反应</b>
         {S.report.wave > 0 && (
           <div className="mt-1 text-[#ffce87]">
             漏怪 {S.report.leaked} · 损失 {S.report.lost} 命（回血前）
           </div>
         )}
         <div className="text-[11px] text-[#8bddcc]">
-          受援命中 {fmtNum(S.report.assists)} 次 · 神像 +{fmtNum(S.report.extraGold)} 金
+          受援命中 {fmtNum(S.report.assists)} 次 · 神像/晶脉 +{fmtNum(S.report.extraGold)} 金
           <br />
           圣殿拦截 {S.report.blocked} 次 · 结算恢复 {S.report.healed} 命
+          <br />
+          <span
+            className="text-[#e6c2ff]"
+            title={`热寂碎裂 ${rc.shatter} · 瘟疫感电 ${rc.conduct} · 碎晶穿刺 ${rc.pierce} · 日食坍缩 ${rc.collapse}`}
+          >
+            元素反应 {fmtNum(S.report.reactions)} 次 · 反应伤 {fmtNum(S.report.reactionDmg)}
+            {S.report.reactions > 0 && (
+              <> ({rc.shatter}热/{rc.conduct}电/{rc.pierce}穿/{rc.collapse}塌)</>
+            )}
+          </span>
         </div>
         {S.report.support.size > 0 && (
           <details className="text-[11px] text-[#b0dce7]">

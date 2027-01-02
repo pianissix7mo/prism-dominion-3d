@@ -1,11 +1,16 @@
 import { lifeCap, milestones } from './sim/formation';
 import { castDecree } from './sim/combat';
+import { bossSignatureForWave } from './sim/bossSkills';
+import { CONTRACTS, PICKABLE_CONTRACT_IDS } from './sim/contracts';
+import { GUARDIANS, GUARDIAN_IDS, SOVEREIGN_TOWER_CAP, type GuardianId } from './sim/guardians';
+import { TERRAIN_DEFS, countTerrain } from './sim/terrain';
 import { FormationPanel } from './ui/RunPanels';
 import { invasion, traits } from './sim/invasion';
 import { AutoMine, BlessingDraft, Evolution, RunIntel } from './ui/RunPanels';
 import { bossSkill, ruleFor } from './sim/progression';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   Gem, Coins, ScrollText,
   Activity,
   Camera,
@@ -16,6 +21,8 @@ import {
   Hammer,
   Heart,
   Lock,
+  Mountain,
+  Orbit,
   Pause,
   Play,
   RotateCcw,
@@ -34,11 +41,14 @@ import { BP_LIST } from './data/blueprints';
 import { BASE_WAVES, getWaveSpec } from './data/waves';
 import { Sound } from './audio/sound';
 import {
+  MAX_TERRAFORM_HIGHLANDS,
   allGems,
   candGems,
   comboSteps,
   createInitialState,
   currentHand,
+  effectiveExcavateCost,
+  effectiveRerollCost,
   evaluateThreat,
   gemCoverage,
   gemStat,
@@ -46,33 +56,46 @@ import {
   keptGems,
   matchRecipe,
   recipeLamps,
+  recipeQualityDiscount,
   rollQFromU,
   selectedGem,
+  swapBuyCost,
+  terraformBuyCost,
   totalWaveClearIncome,
   towerAuraInfo,
   type GameState,
   type TargetMode,
 } from './sim/state';
+import { MAPS, MAP_IDS, type MapChoice } from './sim/maps';
 import {
   TECH_BASES,
   armDirectForge,
+  armSwap,
+  armTerraform,
   ascendBaseGem,
   autoPlaceBlueprint,
   buyHealLives,
   buyMiner,
   buyMinerEff,
+  buySwapCharge,
   buyTech,
+  buyTerraformCharge,
   canUndo,
   castOrbitalStrike,
   castOverdrive,
+  castSingularity,
   demolishGem,
+  discardAllCandidates,
   enterEndless,
   excavateWall,
+  executeSwap,
+  executeTerraform,
   fuseSpecial,
   initGame,
   pickCandidate,
   placeAt,
   rerollHand,
+  selectContract,
   sellRefund,
   starInfuseGem,
   startWave,
@@ -98,18 +121,18 @@ import {
 } from './render3d/engine';
 import { GemSvgIcon, PrismCrestLogo } from './ui/icons';
 
-function reqLabel(r: RecipeReq): string {
+function reqLabel(r: RecipeReq, discount = 0): string {
   if (r.kind === 'anyEternal') return '任意永恒';
-  if (r.kind === 'anyFlawless') return '任意完美';
+  if (r.kind === 'anyFlawless') return discount > 0 ? `任意${QUAL[Math.max(0, 3 - discount)].name}+` : '任意完美';
   if (r.kind === 'spec') return SPECIALS[r.specId].name;
-  return `${QUAL[r.minQ].name}${ELEMENTS[r.elem].name}`;
+  return `${QUAL[Math.max(0, r.minQ - discount)].name}${ELEMENTS[r.elem].name}`;
 }
 
 export default function App() {
   const stateRef = useRef<GameState | null>(null);
   if (!stateRef.current) {
     const s = createInitialState((Date.now() ^ 0x5f3759df) >>> 0);
-    initGame(s, 1);
+    initGame(s, 1, 'none', 'random');
     stateRef.current = s;
   }
   const S = stateRef.current;
@@ -128,6 +151,8 @@ export default function App() {
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('autostart') === '1';
   });
+  const [pickedGuardian, setPickedGuardian] = useState<GuardianId>('none');
+  const [pickedMap, setPickedMap] = useState<MapChoice>('random');
   const [tick, setTick] = useState(0);
   const [camMode, setCamMode] = useState<CameraMode>('diorama');
   const [quality, setQuality] = useState<QualityMode>('high');
@@ -224,6 +249,21 @@ export default function App() {
     (cell: number) => {
       Sound.init();
       const cur = stateRef.current!;
+      if (cur.terraformMode) {
+        executeTerraform(cur, cell);
+        sync();
+        return;
+      }
+      if (cur.swapMode >= 0) {
+        if (cell === cur.swapMode) {
+          cur.swapMode = -1;
+          computeCoachAdvice(cur);
+        } else {
+          executeSwap(cur, cur.swapMode, cell);
+        }
+        sync();
+        return;
+      }
       if (cur.forgeMode) {
         placeAt(cur, cell);
         sync();
@@ -232,6 +272,11 @@ export default function App() {
       if (cur.phase === 'PLACE') {
         const existing = cur.cells[cell];
         if (existing && existing.type === 'GEM') {
+          cur.selectedCell = cell;
+          sync();
+          return;
+        }
+        if (cur.terrain[cell] === 'rift') {
           cur.selectedCell = cell;
           sync();
           return;
@@ -249,7 +294,7 @@ export default function App() {
         }
       }
       const existing = cur.cells[cell];
-      cur.selectedCell = existing ? cell : -1;
+      cur.selectedCell = existing || cur.terrain[cell] ? cell : -1;
       cur.confirmDemolishId = null;
       sync();
     },
@@ -268,6 +313,8 @@ export default function App() {
         onCellClick: handleBoardClick,
         onCancelForge: () => {
           S.forgeMode = null;
+          S.swapMode = -1;
+          S.terraformMode = null;
           computeCoachAdvice(S);
           sync();
         },
@@ -299,13 +346,13 @@ export default function App() {
     (e?: React.MouseEvent<HTMLButtonElement>) => {
       e?.currentTarget.blur();
       Sound.init();
-      initGame(S, S.diff);
+      initGame(S, S.diff, pickedGuardian, pickedMap);
       saveGame(S);
       setSaveMeta(loadSaveMeta());
       setStarted(true);
       sync();
     },
-    [S, sync],
+    [S, pickedGuardian, pickedMap, sync],
   );
 
   const handleContinueSave = useCallback(
@@ -313,6 +360,7 @@ export default function App() {
       e?.currentTarget.blur();
       Sound.init();
       if (restoreSavedGame(S)) {
+        setPickedGuardian(S.run.guardian);
         setStarted(true);
         sync();
       } else {
@@ -334,6 +382,9 @@ export default function App() {
         if (k === 'enter' || k === ' ') {
           e.preventDefault();
           Sound.init();
+          initGame(S, S.diff, pickedGuardian, pickedMap);
+          saveGame(S);
+          setSaveMeta(loadSaveMeta());
           setStarted(true);
           sync();
         }
@@ -345,7 +396,7 @@ export default function App() {
         purchase(S, e.shiftKey ? 5 : 1);
         sync();
       } else if (k === 'a') {
-        if (S.phase === 'PLACE' && !S.forgeMode) {
+        if (S.phase === 'PLACE' && !S.forgeMode && S.swapMode < 0 && !S.terraformMode) {
           autoPlaceBlueprint(S);
           sync();
         }
@@ -360,8 +411,18 @@ export default function App() {
           sync();
         }
       } else if (k === 'r') {
-        if (S.phase === 'PLACE' && !S.forgeMode) {
+        if (S.phase === 'PLACE' && !S.forgeMode && S.swapMode < 0 && !S.terraformMode) {
           rerollHand(S);
+          sync();
+        }
+      } else if (k === 'x') {
+        if (S.phase === 'VICTORY' || S.phase === 'DEFEAT') return;
+        if (S.swapMode >= 0) {
+          S.swapMode = -1;
+          computeCoachAdvice(S);
+          sync();
+        } else if (S.selectedCell >= 0) {
+          armSwap(S, S.selectedCell);
           sync();
         }
       } else if (k === 'q') {
@@ -369,6 +430,9 @@ export default function App() {
         sync();
       } else if (k === 'w') {
         castOrbitalStrike(S);
+        sync();
+      } else if (k === 'f') {
+        castSingularity(S);
         sync();
       } else if (k === 'm') {
         setMuted(Sound.toggleMute());
@@ -391,8 +455,10 @@ export default function App() {
         S.speed = Number(k);
         sync();
       } else if (k === 'escape') {
-        if (S.forgeMode) {
+        if (S.swapMode >= 0 || S.forgeMode || S.terraformMode) {
+          S.swapMode = -1;
           S.forgeMode = null;
+          S.terraformMode = null;
           computeCoachAdvice(S);
           sync();
         } else if (S.paused) {
@@ -406,7 +472,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [started, S, sync, contextLost, webglError]);
+  }, [started, S, pickedGuardian, pickedMap, sync, contextLost, webglError]);
 
   // Derived HUD data (cheap per-sync calculations)
   const rule = ruleFor(S);
@@ -415,11 +481,17 @@ export default function App() {
   const selG = selectedGem(S);
   const selCellObj = S.selectedCell >= 0 ? S.cells[S.selectedCell] : null;
   const selWall = selCellObj && selCellObj.type === 'WALL' ? selCellObj : null;
+  const selTerrain = S.selectedCell >= 0 ? S.terrain[S.selectedCell] : null;
   const hand = currentHand(S);
   const threat = evaluateThreat(S);
   const activeBoss = S.enemies.find(e => !e.dead && e.isBoss) || null;
   const kept = keptGems(S);
   const cands = candGems(S);
+  const activeGuard = GUARDIANS[S.run.guardian];
+  const rerollCost = effectiveRerollCost(S);
+  const excavateCost = effectiveExcavateCost(S);
+  const recipeDiscount = recipeQualityDiscount(S);
+  const atSovereignCap = S.run.guardian === 'sovereign' && kept.length >= SOVEREIGN_TOWER_CAP;
 
   // Owned count map for all recipes
   const ownedSpecCount = useMemo(() => {
@@ -511,6 +583,99 @@ export default function App() {
             <span className="tabular text-[#b8f4ff]">{S.route ? S.route.steps : 0}步</span>
           </div>
 
+          <button
+            type="button"
+            className={`stat-chip cursor-pointer shrink-0 whitespace-nowrap ${
+              S.swapMode >= 0 ? 'border-[#52f2ff] bg-[#153042] text-[#9ff8ff]' : ''
+            }`}
+            title="相位换位次数：选中任意塔或墙后按 X 与另一格互换（不改路径），点击前往灵金商店购买"
+            onClick={() => {
+              if (S.swapMode >= 0) {
+                S.swapMode = -1;
+                computeCoachAdvice(S);
+              } else if (S.selectedCell >= 0 && S.cells[S.selectedCell] && S.swapCharges > 0) {
+                armSwap(S, S.selectedCell);
+              } else {
+                S.activeTab = 'economy';
+              }
+              sync();
+            }}
+          >
+            <ArrowLeftRight className="w-3.5 h-3.5 text-[#6be8ff]" />
+            <span className="tabular text-[#b8f4ff]">{S.swapCharges}</span>
+          </button>
+
+          {S.terraformCharges > 0 && (
+            <button
+              type="button"
+              className={`stat-chip cursor-pointer shrink-0 whitespace-nowrap ${
+                S.terraformMode ? 'border-[#79f2c8] bg-[#14332d] text-[#a6ffe0]' : ''
+              }`}
+              title="星界地脉令：可在灵金商店用来升起高台或净化虚空裂隙"
+              onClick={() => {
+                S.activeTab = 'economy';
+                sync();
+              }}
+            >
+              <Mountain className="w-3.5 h-3.5 text-[#79f2c8]" />
+              <span className="tabular text-[#a6ffe0]">{S.terraformCharges}</span>
+            </button>
+          )}
+
+          {S.run.contract !== 'none' && (
+            <button
+              type="button"
+              className="stat-chip cursor-pointer shrink-0 whitespace-nowrap"
+              style={{
+                borderColor: `${CONTRACTS[S.run.contract].col}88`,
+                color: CONTRACTS[S.run.contract].col,
+                background: 'rgba(34,20,58,0.78)',
+              }}
+              title={`本波赏金契约：${CONTRACTS[S.run.contract].challenge} → ${CONTRACTS[S.run.contract].reward}`}
+              onClick={() => {
+                S.activeTab = 'economy';
+                sync();
+              }}
+            >
+              <span>
+                {CONTRACTS[S.run.contract].icon} {CONTRACTS[S.run.contract].short}
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="stat-chip cursor-pointer shrink-0 whitespace-nowrap"
+            style={{ borderColor: `${MAPS[S.mapId].col}66`, color: MAPS[S.mapId].col }}
+            title={`当前地图：${MAPS[S.mapId].name}（${MAPS[S.mapId].short}）· ${MAPS[S.mapId].brief}`}
+            onClick={() => {
+              S.activeTab = 'intel';
+              sync();
+            }}
+          >
+            <span>{MAPS[S.mapId].icon} {MAPS[S.mapId].name}</span>
+          </button>
+
+          {S.run.guardian !== 'none' && (
+            <button
+              type="button"
+              className="stat-chip cursor-pointer shrink-0 whitespace-nowrap"
+              style={{ borderColor: `${activeGuard.col}66`, color: activeGuard.col }}
+              title={`${activeGuard.name} · 增益：${activeGuard.perk} / 代价：${activeGuard.tradeoff}`}
+              onClick={() => {
+                S.activeTab = 'intel';
+                sync();
+              }}
+            >
+              <span>{activeGuard.icon} {activeGuard.name}</span>
+              {S.run.guardian === 'sovereign' && (
+                <span className="tabular text-[10px] text-[#ffe599]">
+                  {kept.length}/{SOVEREIGN_TOWER_CAP}塔
+                </span>
+              )}
+            </button>
+          )}
+
           <div className="stat-chip hidden xl:inline-flex">
             <Swords className="w-3.5 h-3.5 text-[#c89eff]" />
             <span className="tabular text-[#e2ccff]">{fmtNum(S.totalDmg)}</span>
@@ -547,7 +712,7 @@ export default function App() {
                     : 'bg-transparent text-[#9aa7c4] hover:text-white'
                 }`}
                 onClick={() => {
-                  initGame(S, idx);
+                  initGame(S, idx, S.run.guardian, pickedMap);
                   sync();
                 }}
               >
@@ -661,9 +826,9 @@ export default function App() {
           <button
             type="button"
             className="btn-ui"
-            title="重新开局"
+            title="重新开局（按当前地图模式重抽）"
             onClick={() => {
-              initGame(S, S.diff);
+              initGame(S, S.diff, S.run.guardian, pickedMap);
               sync();
             }}
           >
@@ -731,24 +896,82 @@ export default function App() {
             )}
 
             {/* Boss HP Bar */}
-            {started && activeBoss && (
-              <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 w-[min(420px,68%)] bg-[#140b15]/95 border border-[#ff5475] rounded-lg px-3 py-2 shadow-xl">
-                <div className="flex items-center justify-between text-xs font-bold mb-1">
-                  <span className="text-[#ff94a8]">☠ {activeBoss.name} · {activeBoss.invulnerable > 0 ? '无敌 ' + activeBoss.invulnerable.toFixed(1) + 's'
-                    : activeBoss.lastStand ? '决死' : activeBoss.enraged ? '狂暴' : bossSkill(S.wave)}</span>
-                  <span className="tabular text-[#ffe0e6]">
-                    <strong className="text-base text-[#fff0a9]">{(100*activeBoss.hp/activeBoss.maxHp).toFixed(1)}%</strong> · {fmtNum(activeBoss.hp)}
+            {started && activeBoss && (() => {
+              const sig = bossSignatureForWave(S.wave);
+              return (
+                <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 w-[min(440px,72%)] bg-[#140b15]/95 border border-[#ff5475] rounded-lg px-3 py-2 shadow-xl">
+                  <div className="flex items-center justify-between text-xs font-bold mb-1 gap-2">
+                    <span className="text-[#ff94a8] truncate">
+                      ☠ {activeBoss.name} · {activeBoss.invulnerable > 0 ? '无敌 ' + activeBoss.invulnerable.toFixed(1) + 's'
+                        : activeBoss.lastStand ? '决死' : activeBoss.enraged ? '狂暴' : bossSkill(S.wave)}
+                    </span>
+                    <span className="tabular text-[#ffe0e6] shrink-0">
+                      <strong className="text-base text-[#fff0a9]">{(100*activeBoss.hp/activeBoss.maxHp).toFixed(1)}%</strong> · {fmtNum(activeBoss.hp)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[10.5px] mb-1 gap-2">
+                    <span style={{ color: sig.col }} title={sig.brief}>
+                      {sig.icon} 专属技：{sig.name}（{Math.max(0, activeBoss.bossAbilityCd).toFixed(1)}s）
+                    </span>
+                    {!!activeBoss.shield && (
+                      <span className="text-[#8beaff] tabular">◆ 护盾 {fmtNum(activeBoss.shield)}</span>
+                    )}
+                  </div>
+                  <div className="w-full h-2 rounded bg-[#2d1320] overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-[#ff3860] to-[#ff9472]"
+                      style={{ width: `${Math.max(0, (activeBoss.hp / activeBoss.maxHp) * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Terraform Mode Active Banner */}
+            {started && S.terraformMode && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 px-4 py-2 rounded-lg bg-[#0f2924]/95 border border-[#5ef2a8] shadow-lg">
+                <Mountain className="w-4 h-4 text-[#79f2c8]" />
+                <div className="text-xs">
+                  <span className="font-bold text-[#8ef7ce]">
+                    {S.terraformMode === 'raise_highland' ? '升起星辉高台：' : '净化虚空裂隙：'}
                   </span>
+                  {S.terraformMode === 'raise_highland'
+                    ? '点击任意普通地块（可直接在晶塔下方升起！）获得 +1.5 射程 / +22% 伤害'
+                    : '点击紫色虚空裂隙，将其转化为 +45% 击杀灵金的晶脉聚能区'}
                 </div>
-                {!!activeBoss.shield && (
-                  <div className="text-[11px] text-[#8beaff] mb-1">◆ 护盾 {fmtNum(activeBoss.shield)}</div>
-                )}
-                <div className="w-full h-2 rounded bg-[#2d1320] overflow-hidden">
-                  <div
-                    className="h-full bg-gradient-to-r from-[#ff3860] to-[#ff9472]"
-                    style={{ width: `${Math.max(0, (activeBoss.hp / activeBoss.maxHp) * 100)}%` }}
-                  />
+                <button
+                  type="button"
+                  className="btn-ui text-[11px] py-1"
+                  onClick={() => {
+                    S.terraformMode = null;
+                    computeCoachAdvice(S);
+                    sync();
+                  }}
+                >
+                  取消 (Esc)
+                </button>
+              </div>
+            )}
+
+            {/* Phase Swap Mode Active Banner */}
+            {started && S.swapMode >= 0 && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 px-4 py-2 rounded-lg bg-[#102638]/95 border border-[#52f2ff] shadow-lg">
+                <ArrowLeftRight className="w-4 h-4 text-[#7ef8ff]" />
+                <div className="text-xs">
+                  <span className="font-bold text-[#8ef6ff]">相位换位就绪：</span>
+                  点击另一座已建造的塔或石墙互换位置（不改变路径 · 剩余 {S.swapCharges} 次）
                 </div>
+                <button
+                  type="button"
+                  className="btn-ui text-[11px] py-1"
+                  onClick={() => {
+                    S.swapMode = -1;
+                    computeCoachAdvice(S);
+                    sync();
+                  }}
+                >
+                  取消 (Esc)
+                </button>
               </div>
             )}
 
@@ -886,7 +1109,7 @@ export default function App() {
                       </span>
                     </div>
                     <div className="text-[10px] text-[#8392b0]">
-                      右键旋转 · 滚轮缩放 · 中键平移 · 悬停预览 3D 全息
+                      高台+射程/伤害 · 晶脉+45%击杀金 · 裂隙可净化
                     </div>
                   </div>
                 )}
@@ -953,11 +1176,36 @@ export default function App() {
                     </div>
                   </div>
                 </button>
+
+                <button
+                  type="button"
+                  className="spell-btn"
+                  disabled={
+                    S.phase !== 'COMBAT' ||
+                    S.spellCd.singularity > 0 ||
+                    S.gold < ECO.spells.singularity.cost ||
+                    S.enemies.length === 0
+                  }
+                  onClick={() => {
+                    castSingularity(S);
+                    sync();
+                  }}
+                >
+                  <Orbit className="w-4 h-4 text-[#d69eff]" />
+                  <div className="text-left leading-tight">
+                    <div className="text-[11px] font-bold">时空奇点 (F)</div>
+                    <div className="text-[10px] text-[#9aa7c4] tabular">
+                      {S.spellCd.singularity > 0
+                        ? `冷却 ${Math.ceil(S.spellCd.singularity)}s`
+                        : `${ECO.spells.singularity.cost}g · 牵引+易伤+反应共振`}
+                    </div>
+                  </div>
+                </button>
               </div>
             )}
           </div>
 
-          {/* === BOTTOM 5-SLOT HAND DOCK & PHASE CONTROLS === */}
+          {/* === BOTTOM HAND DOCK & PHASE CONTROLS === */}
           {started && (
           <footer className="hand-dock">
             <div className="flex items-center gap-1.5 overflow-x-auto custom-scroll py-0.5">
@@ -1022,7 +1270,7 @@ export default function App() {
                   <button
                     type="button"
                     className="btn-ui btn-gold"
-                    disabled={!!S.forgeMode}
+                    disabled={!!S.forgeMode || S.swapMode >= 0}
                     onClick={() => {
                       autoPlaceBlueprint(S);
                       sync();
@@ -1045,13 +1293,13 @@ export default function App() {
                   <button
                     type="button"
                     className="btn-ui"
-                    disabled={S.gold < ECO.rerollCost(S.waveRerolls) || !!S.forgeMode}
+                    disabled={S.gold < rerollCost || !!S.forgeMode || S.swapMode >= 0}
                     onClick={() => {
                       rerollHand(S);
                       sync();
                     }}
                   >
-                    重铸 ({ECO.rerollCost(S.waveRerolls)}g)
+                    重铸 ({rerollCost}g)
                   </button>
                 </>
               )}
@@ -1063,6 +1311,8 @@ export default function App() {
                       <button
                         type="button"
                         className="btn-ui btn-gold"
+                        disabled={atSovereignCap}
+                        title={atSovereignCap ? `万象主宰已达 ${SOVEREIGN_TOWER_CAP} 塔上限，请先融合神塔或全化为墙` : undefined}
                         onClick={() => {
                           pickCandidate(S, selG, false);
                           sync();
@@ -1085,8 +1335,20 @@ export default function App() {
                     </>
                   ) : (
                     <span className="text-xs text-[#ffe599] font-bold">
-                      点选 1 颗候选宝石保留
+                      {atSovereignCap ? `已达 ${SOVEREIGN_TOWER_CAP} 塔上限：融合神塔或全化为墙` : '点选 1 颗候选宝石保留'}
                     </span>
+                  )}
+                  {atSovereignCap && (
+                    <button
+                      type="button"
+                      className="btn-ui btn-active"
+                      onClick={() => {
+                        discardAllCandidates(S);
+                        sync();
+                      }}
+                    >
+                      全化为墙
+                    </button>
                   )}
                   <button
                     type="button"
@@ -1198,8 +1460,8 @@ export default function App() {
             </button>
           </div>
 
-          {/* Selected Tower / Wall Inspector */}
-          {(selG || selWall) && (
+          {/* Selected Tower / Wall / Terrain Inspector */}
+          {(selG || selWall || selTerrain) && (
             <div className="mobile-inspector shrink-0 p-2 max-h-[38vh] overflow-y-auto custom-scroll bg-[#121a30] border-b border-[rgba(232,192,108,0.28)]">
               {selG ? (
                 (() => {
@@ -1229,10 +1491,22 @@ export default function App() {
                                 </span>
                               )}
                             </div>
-                            <div className="text-[10px] text-[#9aa7c4] flex items-center gap-1.5">
+                            <div className="text-[10px] text-[#9aa7c4] flex items-center gap-1.5 flex-wrap">
                               <span>{coordLabel(selG.c)}</span>
                               <span>·</span>
                               <span style={{ color: st.hi }}>{st.tierName}</span>
+                              {selTerrain && (
+                                <span
+                                  className="px-1 rounded text-[9px] font-bold"
+                                  style={{
+                                    background: `${TERRAIN_DEFS[selTerrain].col}22`,
+                                    color: TERRAIN_DEFS[selTerrain].col,
+                                  }}
+                                  title={TERRAIN_DEFS[selTerrain].desc}
+                                >
+                                  {TERRAIN_DEFS[selTerrain].short}
+                                </span>
+                              )}
                               {selG.mvp > 0 && (
                                 <span className="text-[#ffe078] font-bold">
                                   MVP×{selG.mvp} (+{selG.mvp * 10}%)
@@ -1356,6 +1630,22 @@ export default function App() {
                             </button>
                           )}
 
+                          <button
+                            type="button"
+                            className={`btn-ui text-[11px] py-1 px-2 ${
+                              S.swapMode === selG.c ? 'btn-active' : ''
+                            }`}
+                            disabled={S.swapCharges <= 0 && S.swapMode !== selG.c}
+                            title="与另一座已建塔或石墙互换位置（不改路径，战中可用 · 快捷键 X）"
+                            onClick={() => {
+                              armSwap(S, selG.c);
+                              sync();
+                            }}
+                          >
+                            <ArrowLeftRight className="w-3 h-3" />
+                            {S.swapMode === selG.c ? '换位中' : `换位 (${S.swapCharges})`}
+                          </button>
+
                           <select
                             className="bg-[#0e1528] border border-[rgba(154,174,214,0.26)] rounded px-1.5 py-1 text-[11px] text-[#dfe8ff] cursor-pointer"
                             value={selG.mode}
@@ -1420,27 +1710,82 @@ export default function App() {
                     </div>
                   );
                 })()
-              ) : (
-                selWall && (
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <div className="text-xs font-bold text-[#dfe8ff]">
-                        玄武岩迷宫墙 · {coordLabel(selWall.c)}
-                      </div>
-                      <div className="text-[10px] text-[#8d9cb8]">
-                        可阻挡地面敌人或用于定向铸晶覆写
-                      </div>
+              ) : selWall ? (
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#dfe8ff] flex items-center gap-1.5 flex-wrap">
+                      <span>玄武岩迷宫墙 · {coordLabel(selWall.c)}</span>
+                      {selTerrain && (
+                        <span
+                          className="px-1 rounded text-[9px] font-bold"
+                          style={{
+                            background: `${TERRAIN_DEFS[selTerrain].col}22`,
+                            color: TERRAIN_DEFS[selTerrain].col,
+                          }}
+                        >
+                          {TERRAIN_DEFS[selTerrain].short}
+                        </span>
+                      )}
+                      {selWall.elem && (S.run.ranks.elem_wall || 0) > 0 && (
+                        <span
+                          className="px-1 rounded text-[9px] font-bold bg-[#281b44] text-[#e6c2ff]"
+                          title="废石点睛激活：经过相邻格的敌人受到元素效果"
+                        >
+                          ◈ {ELEMENTS[selWall.elem].name}余韵
+                        </span>
+                      )}
                     </div>
+                    <div className="text-[10px] text-[#8d9cb8]">
+                      可阻挡地面敌人、定向铸晶覆写，或与主力塔相位换位
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      className={`btn-ui text-[11px] ${S.swapMode === selWall.c ? 'btn-active' : ''}`}
+                      disabled={S.swapCharges <= 0 && S.swapMode !== selWall.c}
+                      title="与任意晶塔互换位置 (X)"
+                      onClick={() => {
+                        armSwap(S, selWall.c);
+                        sync();
+                      }}
+                    >
+                      <ArrowLeftRight className="w-3 h-3" />
+                      换位
+                    </button>
                     <button
                       type="button"
                       className="btn-ui text-[11px]"
-                      disabled={S.phase === 'COMBAT' || S.gold < ECO.excavateCost}
+                      disabled={S.phase === 'COMBAT' || S.gold < excavateCost}
                       onClick={() => {
                         excavateWall(S, selWall.c);
                         sync();
                       }}
                     >
-                      ⛏ 凿除 ({ECO.excavateCost}g)
+                      ⛏ 凿除 ({excavateCost === 0 ? '免费' : `${excavateCost}g`})
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                selTerrain && (
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold flex items-center gap-1.5" style={{ color: TERRAIN_DEFS[selTerrain].col }}>
+                        <span>{TERRAIN_DEFS[selTerrain].name} · {coordLabel(S.selectedCell)}</span>
+                      </div>
+                      <div className="text-[10px] text-[#b5c2de] mt-0.5">
+                        {TERRAIN_DEFS[selTerrain].desc}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="w-5 h-5 flex items-center justify-center rounded bg-[#0d1524] border border-[rgba(154,174,214,0.25)] text-[#9aa7c4] hover:text-white cursor-pointer text-xs leading-none shrink-0"
+                      onClick={() => {
+                        S.selectedCell = -1;
+                        sync();
+                      }}
+                    >
+                      ×
                     </button>
                   </div>
                 )
@@ -1595,7 +1940,7 @@ export default function App() {
                             }}
                           >
                             {lamps[ri] ? '✓ ' : ''}
-                            {reqLabel(req)}
+                            {reqLabel(req, recipeDiscount)}
                           </span>
                         ))}
                       </div>
@@ -1728,57 +2073,206 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* 10-Element Direct Forge */}
-                <div className="rounded-lg p-2.5 bg-[#141c33] border border-[rgba(107,232,255,0.24)]">
-                  <div className="text-xs font-bold text-[#8ef2ff] mb-1.5">
-                    ✨ 定向铸晶（选元素直接落子）
+                {/* Wave Bounty Contracts (Phase 2) */}
+                <div className="rounded-lg p-2.5 bg-[#141c33] border border-[rgba(255,176,120,0.3)]">
+                  <div className="flex items-center justify-between text-xs font-bold text-[#ffcf8b] mb-1">
+                    <span>📜 波次赏金契约</span>
+                    <span className="text-[10px] font-normal text-[#9aa7c4]">
+                      {S.run.contract !== 'none'
+                        ? `已签：${CONTRACTS[S.run.contract].name}`
+                        : `已完成 ${S.run.contractWins} 次`}
+                    </span>
                   </div>
-                  <div className="grid grid-cols-5 gap-1 mb-2">
-                    {ELEM_KEYS.map(ek => (
-                      <button
-                        key={ek}
-                        type="button"
-                        className={`flex flex-col items-center p-1 rounded border cursor-pointer ${
-                          S.forgePickElem === ek
-                            ? 'bg-[#213054] border-[#6be8ff]'
-                            : 'bg-[#0e1527] border-[rgba(154,174,214,0.16)]'
-                        }`}
-                        onClick={() => {
-                          S.forgePickElem = ek;
-                          sync();
-                        }}
-                      >
-                        <GemSvgIcon elem={ek} size={20} />
-                        <span className="text-[9px] text-[#d5e2ff]">{ELEMENTS[ek].short}</span>
-                      </button>
-                    ))}
+                  <div className="text-[10px] text-[#8fa0c0] mb-1.5">
+                    开波前可选 1 项战术挑战，通波兑现高额赏金（再次点击取消）
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
-                    {[2, 3].map(q => {
-                      const cost = ECO.directForgeCost(q, S.directForgeBuys[q] || 0);
-                      const armed =
-                        S.forgeMode?.elem === S.forgePickElem && S.forgeMode?.q === q;
+                    {PICKABLE_CONTRACT_IDS.map(cid => {
+                      const def = CONTRACTS[cid];
+                      const active = S.run.contract === cid;
+                      const cd = S.run.contractCds[cid] || 0;
+                      const disabled = S.phase === 'COMBAT' || (cd > 0 && !active);
                       return (
                         <button
-                          key={q}
+                          key={cid}
                           type="button"
-                          className={`btn-ui text-[11px] ${armed ? 'btn-active' : ''}`}
-                          disabled={S.gold < cost && !armed}
+                          disabled={disabled}
+                          className={`btn-ui flex-col items-start text-left py-1.5 px-2 transition ${
+                            active ? 'btn-active' : ''
+                          }`}
+                          style={
+                            active
+                              ? { borderColor: def.col, boxShadow: `0 0 10px ${def.col}44` }
+                              : undefined
+                          }
                           onClick={() => {
-                            armDirectForge(S, S.forgePickElem, q);
+                            selectContract(S, active ? 'none' : cid);
                             sync();
                           }}
                         >
-                          {armed ? '已就绪(点棋盘)' : `铸${QUAL[q].name} (${fmtNum(cost)}g)`}
+                          <div className="w-full flex items-center justify-between gap-1 text-[11px] font-extrabold" style={{ color: active ? '#fff' : def.col }}>
+                            <span>
+                              {def.icon} {def.name}
+                            </span>
+                            {cd > 0 && !active && (
+                              <span className="text-[9px] text-[#ffadbb] tabular">CD {cd}波</span>
+                            )}
+                            {active && (
+                              <span className="text-[9px] px-1 rounded bg-white/15 text-white">已签</span>
+                            )}
+                          </div>
+                          <div className="text-[9.5px] text-[#ffadbb]/90 leading-snug mt-0.5">
+                            {def.challenge}
+                          </div>
+                          <div className="text-[9.5px] text-[#7df7c8] leading-snug">
+                            {def.reward}
+                          </div>
                         </button>
                       );
                     })}
                   </div>
                 </div>
 
-                {/* Infinite Tech & Repair */}
+                {/* 10-Element Direct Forge */}
+                <div className="rounded-lg p-2.5 bg-[#141c33] border border-[rgba(107,232,255,0.24)]">
+                  <div className="text-xs font-bold text-[#8ef2ff] mb-1.5">
+                    ✨ 定向铸晶（选元素直接落子）
+                  </div>
+                  {S.run.guardian === 'alchemist' ? (
+                    <div className="text-[11px] text-[#ffadbb] bg-[#2a1724] border border-[#ff6b8a]/35 rounded px-2.5 py-2">
+                      ⚗ 炼金赌圣禁用定向铸晶（改为 6 格抽牌、半价重铸与连击额外 +1★）。
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-5 gap-1 mb-2">
+                        {ELEM_KEYS.map(ek => (
+                          <button
+                            key={ek}
+                            type="button"
+                            className={`flex flex-col items-center p-1 rounded border cursor-pointer ${
+                              S.forgePickElem === ek
+                                ? 'bg-[#213054] border-[#6be8ff]'
+                                : 'bg-[#0e1527] border-[rgba(154,174,214,0.16)]'
+                            }`}
+                            onClick={() => {
+                              S.forgePickElem = ek;
+                              sync();
+                            }}
+                          >
+                            <GemSvgIcon elem={ek} size={20} />
+                            <span className="text-[9px] text-[#d5e2ff]">{ELEMENTS[ek].short}</span>
+                          </button>
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {[2, 3].map(q => {
+                          const cost = ECO.directForgeCost(q, S.directForgeBuys[q] || 0);
+                          const armed =
+                            S.forgeMode?.elem === S.forgePickElem && S.forgeMode?.q === q;
+                          return (
+                            <button
+                              key={q}
+                              type="button"
+                              className={`btn-ui text-[11px] ${armed ? 'btn-active' : ''}`}
+                              disabled={(S.gold < cost && !armed) || atSovereignCap}
+                              onClick={() => {
+                                armDirectForge(S, S.forgePickElem, q);
+                                sync();
+                              }}
+                            >
+                              {armed ? '已就绪(点棋盘)' : `铸${QUAL[q].name} (${fmtNum(cost)}g)`}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {/* Active Terraforming (Phase 2) */}
+                <div className="rounded-lg p-2.5 bg-[#141c33] border border-[rgba(125,247,200,0.28)]">
+                  <div className="flex items-center justify-between text-xs font-bold text-[#7df7c8] mb-1">
+                    <span>⛰ 星界地形改造</span>
+                    <span className="text-[10px] tabular text-[#ffe599]">
+                      剩余改造 {S.terraformCharges} 次
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-[#9aa7c4] mb-1.5">
+                    W8/W15 及无尽每 10 波免费赠 1 次 · 每 6 波触发地脉潮汐
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      className={`btn-ui flex-col items-start text-left py-1.5 px-2 ${
+                        S.terraformMode === 'raise_highland' ? 'btn-active' : ''
+                      }`}
+                      disabled={
+                        (S.terraformCharges <= 0 && S.terraformMode !== 'raise_highland') ||
+                        (S.terraformHighlandsUsed >= MAX_TERRAFORM_HIGHLANDS &&
+                          S.terraformMode !== 'raise_highland')
+                      }
+                      onClick={() => {
+                        armTerraform(S, 'raise_highland');
+                        sync();
+                      }}
+                    >
+                      <span className="text-[11px] font-bold text-[#ffdf8a]">
+                        {S.terraformMode === 'raise_highland'
+                          ? '取消：升起高台'
+                          : `⛰ 升起高台 (${S.terraformHighlandsUsed}/${MAX_TERRAFORM_HIGHLANDS})`}
+                      </span>
+                      <span className="text-[9.5px] text-[#a6b9be]">
+                        平地/塔下→高台 (+22%伤/+1.5射程)
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`btn-ui flex-col items-start text-left py-1.5 px-2 ${
+                        S.terraformMode === 'seal_rift' ? 'btn-active' : ''
+                      }`}
+                      disabled={
+                        S.phase === 'COMBAT' ||
+                        (S.terraformCharges <= 0 && S.terraformMode !== 'seal_rift') ||
+                        (countTerrain(S.terrain, 'rift') <= 0 && S.terraformMode !== 'seal_rift')
+                      }
+                      onClick={() => {
+                        armTerraform(S, 'seal_rift');
+                        sync();
+                      }}
+                    >
+                      <span className="text-[11px] font-bold text-[#7df7c8]">
+                        {S.terraformMode === 'seal_rift'
+                          ? '取消：净化裂隙'
+                          : `◈ 净化裂隙 (${countTerrain(S.terrain, 'rift')}处)`}
+                      </span>
+                      <span className="text-[9.5px] text-[#a6b9be]">
+                        备战期裂隙→晶脉 (+45%击杀金/可筑塔)
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn-ui col-span-2 flex-row items-center justify-between py-1.5 px-2.5"
+                      disabled={S.gold < terraformBuyCost(S.terraformBuys)}
+                      onClick={() => {
+                        buyTerraformCharge(S);
+                        sync();
+                      }}
+                    >
+                      <span className="text-[11px] font-bold text-[#8ef6ff]">
+                        ⛰ 购买星界改造 +1（当前 {S.terraformCharges} 次）
+                      </span>
+                      <span className="text-[10px] text-[#ffe599] tabular">
+                        {fmtNum(terraformBuyCost(S.terraformBuys))}g
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Infinite Tech, Phase Swap & Repair */}
                 <div className="rounded-lg p-2.5 bg-[#141c33] border border-[rgba(154,174,214,0.2)]">
-                  <div className="text-xs font-bold text-[#ffe599] mb-1.5">⚡ 无限祭坛科技</div>
+                  <div className="text-xs font-bold text-[#ffe599] mb-1.5">⚡ 无限祭坛科技与战术</div>
                   <div className="grid grid-cols-2 gap-1.5">
                     {(
                       [
@@ -1824,6 +2318,24 @@ export default function App() {
                         {fmtNum(ECO.healCost(S.tech.healBuys))}g
                       </span>
                     </button>
+
+                    <button
+                      type="button"
+                      className="btn-ui col-span-2 flex-row items-center justify-between py-1.5 px-2.5"
+                      disabled={S.gold < swapBuyCost(S.swapBuys)}
+                      onClick={() => {
+                        buySwapCharge(S);
+                        sync();
+                      }}
+                    >
+                      <span className="text-[11px] font-bold text-[#8ef6ff] flex items-center gap-1.5">
+                        <ArrowLeftRight className="w-3.5 h-3.5" />
+                        相位换位 +1（当前 {S.swapCharges} 次）
+                      </span>
+                      <span className="text-[10px] text-[#ffe599] tabular">
+                        {fmtNum(swapBuyCost(S.swapBuys))}g
+                      </span>
+                    </button>
                   </div>
                 </div>
               </>
@@ -1846,20 +2358,39 @@ export default function App() {
                     <div>血量: {fmtNum(waveSpec.hp * ECO.diff[S.diff].hpMult * ECO.risks[S.risk].hpMult)}</div>
                     <div>护甲: {waveSpec.armor + rule.armor}</div>
                   </div>
+                  {S.run.contract !== 'none' && (
+                    <div
+                      className="text-[11px] font-bold mb-1 px-2 py-1 rounded border"
+                      style={{
+                        color: CONTRACTS[S.run.contract].col,
+                        background: 'rgba(13,19,36,0.75)',
+                        borderColor: `${CONTRACTS[S.run.contract].col}66`,
+                      }}
+                    >
+                      {CONTRACTS[S.run.contract].icon} 契约：{CONTRACTS[S.run.contract].name}（
+                      {CONTRACTS[S.run.contract].challenge} → {CONTRACTS[S.run.contract].reward}）
+                    </div>
+                  )}
                   {elite && <div className="text-[11px] text-[#ffce87] mb-1">
                     {traits[elite][0]}精英 · {traits[elite][1]} · 生命 ×1.45，漏过扣 2 命
                   </div>}
-                  {waveSpec.boss && (
-                    <div className="text-[11px] text-[#ff99a8] font-bold">
-                      ☠ 首领：{waveSpec.boss.name}（HP {fmtNum(waveSpec.boss.hp * ECO.diff[S.diff].hpMult * ECO.risks[S.risk].hpMult)}，甲{' '}
-                      {waveSpec.boss.armor + rule.armor}）
-                      <div>连续受控后免控 5 秒 · {S.endless && S.wave % 25 === 0 ? '泰坦 2.5% 斩杀上限，半血与 22% 血量短暂无敌' : '首领斩杀上限 6%'}</div>
-                      <div>10% 护盾 · 半血移速 +25% · {bossSkill(S.wave) === '召唤' ? '半血召唤双卫' : '阵亡分裂为双卫'}</div>
-                    </div>
-                  )}
+                  {waveSpec.boss && (() => {
+                    const bSig = bossSignatureForWave(S.wave);
+                    return (
+                      <div className="text-[11px] text-[#ff99a8] font-bold">
+                        ☠ 首领：{waveSpec.boss.name}（HP {fmtNum(waveSpec.boss.hp * ECO.diff[S.diff].hpMult * ECO.risks[S.risk].hpMult)}，甲{' '}
+                        {waveSpec.boss.armor + rule.armor}）
+                        <div>连续受控后免控 5 秒 · {S.endless && S.wave % 25 === 0 ? '泰坦 2.5% 斩杀上限，半血与 22% 血量短暂无敌' : '首领斩杀上限 6%'}</div>
+                        <div>10% 护盾 · 半血移速 +25% · {bossSkill(S.wave) === '召唤' ? '半血召唤双卫' : '阵亡分裂为双卫'}</div>
+                        <div className="text-[#ffd28e] mt-0.5">
+                          {bSig.icon} 专属技：{bSig.name}（每 {bSig.cd}s · {bSig.brief}）
+                        </div>
+                      </div>
+                    );
+                  })()}
                   <div className="text-[10px] text-[#9aa7c4] mt-1">
                     {waveSpec.boss
-                      ? '建议保留破甲/百分比压血/魔镜爆发神塔，善用 Q 超频与 W 光陨集火首领。'
+                      ? '建议保留破甲/百分比压血/魔镜爆发神塔，善用 Q 超频、W 光陨与 F 时空奇点集火首领。'
                       : waveSpec.fly
                         ? '飞行单位无视迷宫石墙，建议配置浮游星巢、苍穹母舰或月华圣轮防空。'
                         : waveSpec.kind === 'regen'
@@ -1957,14 +2488,99 @@ export default function App() {
       {!started && (
         <div className="title-overlay">
           <div className="flex flex-col items-center text-center gap-2 mt-2">
-            <PrismCrestLogo size={78} />
+            <PrismCrestLogo size={74} />
             <h1 className="title-heading">棱镜霸权 3D</h1>
             <div className="px-4 py-1 rounded-full bg-[#070f1a]/75 border border-[#e6be70]/35 text-xs sm:text-sm font-bold tracking-[0.26em] text-[#ccf4ff] uppercase shadow-lg">
               星辉圣城 · 无尽围攻
             </div>
           </div>
 
-          <div className="flex flex-col items-center gap-3">
+          <div className="flex flex-col items-center gap-2.5 w-full max-w-4xl px-3">
+            {/* Starting Map Selector (Random by default + 5 live-previewable maps) */}
+            <div className="w-full rounded-xl bg-[#070f1d]/82 border border-[#7ce8ff]/30 p-2.5 backdrop-blur-md shadow-xl">
+              <div className="flex items-center justify-between text-[11px] font-bold text-[#9ff4ff] px-1 mb-1.5">
+                <span>选择开局地图格局（默认每局随机抽取）</span>
+                <span className="text-[10px] font-normal text-[#9eb4d8]">
+                  {pickedMap === 'random'
+                    ? `🎲 随机地图（当前预览：${MAPS[S.mapId].icon}${MAPS[S.mapId].name}）`
+                    : `${MAPS[pickedMap].icon} ${MAPS[pickedMap].name} · ${MAPS[pickedMap].short}`}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                {( ['random', ...MAP_IDS] as MapChoice[] ).map(mc => {
+                  const isRnd = mc === 'random';
+                  const active = pickedMap === mc;
+                  const col = isRnd ? '#7df7c8' : MAPS[mc].col;
+                  return (
+                    <button
+                      key={mc}
+                      type="button"
+                      className="text-left rounded-lg px-2 py-1.5 border transition cursor-pointer flex flex-col gap-0.5"
+                      style={{
+                        background: active ? 'rgba(22,42,68,0.94)' : 'rgba(10,16,32,0.75)',
+                        borderColor: active ? col : 'rgba(154,174,214,0.22)',
+                        boxShadow: active ? `0 0 10px ${col}44` : undefined,
+                      }}
+                      title={isRnd ? '每次开局随机抽取 5 套战术地图之一' : MAPS[mc].brief}
+                      onClick={() => {
+                        setPickedMap(mc);
+                        initGame(S, S.diff, pickedGuardian, mc);
+                        sync();
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[11px] font-extrabold" style={{ color: col }}>
+                        <span>{isRnd ? '🎲 随机地图' : `${MAPS[mc].icon} ${MAPS[mc].name}`}</span>
+                      </div>
+                      <div className="text-[9.5px] text-[#b4c5e4] leading-tight truncate">
+                        {isRnd ? '5 套地图随机' : MAPS[mc].short}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="text-[10px] text-[#b8cae8] px-1 mt-1.5">
+                {pickedMap === 'random'
+                  ? '每局自动在 5 套不同路径与地形格局中随机抽取；再点一次「随机地图」可实时切换背景预览。'
+                  : MAPS[pickedMap].brief}
+              </div>
+            </div>
+
+            {/* Starting Guardian Selector */}
+            <div className="w-full rounded-xl bg-[#070f1d]/82 border border-[#e6be70]/30 p-2.5 backdrop-blur-md shadow-xl">
+              <div className="flex items-center justify-between text-[11px] font-bold text-[#ffe599] px-1 mb-2">
+                <span>选择开局守护灵（不同玩法规则与构筑流派）</span>
+                <span className="text-[10px] font-normal text-[#9eb4d8]">
+                  已选：{GUARDIANS[pickedGuardian].icon} {GUARDIANS[pickedGuardian].name}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                {GUARDIAN_IDS.map(gid => {
+                  const g = GUARDIANS[gid];
+                  const active = pickedGuardian === gid;
+                  return (
+                    <button
+                      key={gid}
+                      type="button"
+                      className="text-left rounded-lg p-2 border transition cursor-pointer flex flex-col gap-0.5"
+                      style={{
+                        background: active ? 'rgba(26,42,74,0.92)' : 'rgba(10,16,32,0.75)',
+                        borderColor: active ? g.col : 'rgba(154,174,214,0.22)',
+                        boxShadow: active ? `0 0 12px ${g.col}44` : undefined,
+                      }}
+                      onClick={() => setPickedGuardian(gid)}
+                    >
+                      <div className="flex items-center justify-between gap-1 text-xs font-extrabold" style={{ color: g.col }}>
+                        <span>{g.icon} {g.name}</span>
+                        {active && <span className="text-[9px] px-1 rounded bg-white/15 text-white">已选</span>}
+                      </div>
+                      <div className="text-[10px] text-[#8ef7ce] leading-snug">{g.perk}</div>
+                      <div className="text-[9.5px] text-[#ffadbb]/90 leading-snug">{g.tradeoff}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {saveError && <p role="alert" className="text-rose-200">无法安全备份或读取进度，原存档已保留。请检查浏览器存储空间后重试。</p>}
             {saveMeta ? (
               <div className="flex flex-wrap items-center justify-center gap-3">
@@ -1974,7 +2590,7 @@ export default function App() {
                   className="title-cta"
                   onClick={handleContinueSave}
                 >
-                  继续上次征程（第 {saveMeta.wave} 波 · {saveMeta.diffName}）
+                  继续上次征程（第 {saveMeta.wave} 波{saveMeta.mapName ? ` · ${saveMeta.mapName}` : ''} · {saveMeta.diffName}）
                 </button>
                 <button
                   type="button"
@@ -1982,7 +2598,7 @@ export default function App() {
                   className="title-cta-secondary"
                   onClick={handleStartGame}
                 >
-                  开启新防线
+                  以「{GUARDIANS[pickedGuardian].name}」开新局
                 </button>
               </div>
             ) : (
@@ -1995,8 +2611,8 @@ export default function App() {
                 开启圣坛防线
               </button>
             )}
-            <div className="px-3.5 py-1 rounded-full bg-[#070e19]/75 border border-[#567486]/40 text-xs text-[#dce9ff] tracking-wider shadow">
-              23×23 浮空迷宫 · 8 套斜阵蓝图 · 60 座四阶神塔 · 百波无尽自动存档
+            <div className="px-3.5 py-1 rounded-full bg-[#070e19]/75 border border-[#567486]/40 text-xs text-[#dce9ff] tracking-wider shadow text-center">
+              5 套随机地图 · 动态高台地形改造 · 4 大守护灵 · 波次赏金契约 · 首领专属技 · 时空奇点
             </div>
           </div>
         </div>
@@ -2011,9 +2627,9 @@ export default function App() {
             <Shield className="w-10 h-10 text-[#f0c96e] mx-auto mb-2" />
             <h2 className="text-xl font-extrabold text-[#fff0be] mb-1">圣坛已暂停</h2>
             <p className="text-xs text-[#9aa7c4] mb-5">
-              当前第 {S.wave} 波 · 迷宫 {S.route?.steps || 0} 步 · 累计输出 {fmtNum(S.totalDmg)}
+              {MAPS[S.mapId].icon} {MAPS[S.mapId].name} · {activeGuard.icon} {activeGuard.name} · 当前第 {S.wave} 波 · 迷宫 {S.route?.steps || 0} 步 · 累计输出 {fmtNum(S.totalDmg)}
             </p>
-            <div className="flex items-center justify-center gap-3">
+            <div className="flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
                 className="btn-ui btn-gold px-5 py-2 text-sm"
@@ -2028,11 +2644,22 @@ export default function App() {
                 type="button"
                 className="btn-ui px-4 py-2 text-sm"
                 onClick={() => {
-                  initGame(S, S.diff);
+                  initGame(S, S.diff, S.run.guardian, pickedMap);
                   sync();
                 }}
               >
                 重新开局
+              </button>
+              <button
+                type="button"
+                className="btn-ui px-4 py-2 text-sm"
+                onClick={() => {
+                  S.paused = false;
+                  setPickedGuardian(S.run.guardian);
+                  setStarted(false);
+                }}
+              >
+                更换地图/守护灵
               </button>
             </div>
           </div>
@@ -2048,6 +2675,8 @@ export default function App() {
               {S.endSnapshot.win ? '浮空圣坛全胜通关！' : '圣坛防线失守'}
             </h2>
             <p className="text-xs text-[#9aa7c4] mb-4">
+              {MAPS[S.mapId].icon} {MAPS[S.mapId].name} ·{' '}
+              {S.endSnapshot.guardianName ? `守护灵：${S.endSnapshot.guardianName} · ` : ''}
               难度：{S.endSnapshot.diffName} · 抵达第 {S.endSnapshot.wave} 波 · 最长迷宫{' '}
               {S.endSnapshot.maxSteps} 步
             </p>
@@ -2069,7 +2698,7 @@ export default function App() {
                 {S.endSnapshot.eternalCount} · 不朽 {S.endSnapshot.immortalCount}
               </div>
             </div>
-            <div className="flex items-center justify-center gap-3">
+            <div className="flex flex-wrap items-center justify-center gap-3">
               {S.endSnapshot.win && (
                 <button
                   type="button"
@@ -2086,11 +2715,21 @@ export default function App() {
                 type="button"
                 className="btn-ui px-5 py-2 text-sm"
                 onClick={() => {
-                  initGame(S, S.diff);
+                  initGame(S, S.diff, S.run.guardian, pickedMap);
                   sync();
                 }}
               >
                 开启新战局
+              </button>
+              <button
+                type="button"
+                className="btn-ui px-4 py-2 text-sm"
+                onClick={() => {
+                  setPickedGuardian(S.run.guardian);
+                  setStarted(false);
+                }}
+              >
+                更换地图/守护灵
               </button>
             </div>
           </div>

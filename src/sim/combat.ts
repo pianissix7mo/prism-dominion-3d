@@ -1,7 +1,11 @@
 import { lifeCap } from './formation';
+import { bossSignatureForWave } from './bossSkills';
+import { CONTRACTS, PICKABLE_CONTRACT_IDS } from './contracts';
+import { GUARDIANS } from './guardians';
 import { concealed, controlled, fractionRate, warded } from './invasion';
-import { bossSkill, haste, overflow, invest, offerBlessings, recordDamage } from './progression';
-import { AIR_SEG, CELLS, ECO, N, WAY, fmtNum, gxOf, gyOf } from '../data/constants';
+import { bossSkill, haste, overflow, invest, offerBlessings, recordDamage, type ReactionKind } from './progression';
+import { LEYLINE_GOLD_MULT, TERRAIN_DEFS, isNearLeyline, triggerTerrainSurge } from './terrain';
+import { CELLS, ECO, N, at, coordLabel, fmtNum, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS } from '../data/elements';
 import { SPECIALS } from '../data/specials';
 import { Sound } from '../audio/sound';
@@ -18,6 +22,8 @@ import {
   spawnRing,
   spawnRune,
   spawnShards,
+  stateAirSeg,
+  stateWaypoints,
   syncCombatDrones,
   syncQuarryDrones,
   totalWaveClearIncome,
@@ -124,6 +130,8 @@ export function execMult(e: EnemyUnit, scale: number): number {
 }
 
 export function spawnEnemy(S: GameState, spec: SpawnSpec): void {
+  const way = stateWaypoints(S);
+  const air = stateAirSeg(S);
   S.enemies.push({
     id: S.nextId++,
     controlScale: (S.field.counts.sapphire || 0) >= 5 ? 0.8 : 1,
@@ -134,8 +142,8 @@ export function spawnEnemy(S: GameState, spec: SpawnSpec): void {
     budget: spec.hp * (spec.isBoss ? 0.018 : 0.07),
     kind: spec.kind,
     name: spec.name,
-    x: WAY[0].x + 0.5,
-    y: WAY[0].y + 0.5,
+    x: way[0].x + 0.5,
+    y: way[0].y + 0.5,
     shield: spec.isBoss ? Math.ceil(spec.hp * 0.1) : 0,
     hp: spec.hp,
     maxHp: spec.hp,
@@ -147,7 +155,7 @@ export function spawnEnemy(S: GameState, spec: SpawnSpec): void {
     isBoss: spec.isBoss,
     regen: spec.regen,
     dist: 0,
-    left: spec.fly ? AIR_SEG.len : S.route ? S.route.steps : 74,
+    left: spec.fly ? air.len : S.route ? S.route.steps : 74,
     ang: 0,
     hitFlash: 0,
     dead: false,
@@ -174,6 +182,15 @@ export function spawnEnemy(S: GameState, spec: SpawnSpec): void {
     burnT: 0,
     burnTower: null,
     plagueMark: null,
+    shatterCd: 0,
+    conductCd: 0,
+    pierceCd: 0,
+    collapseCd: 0,
+    wallTickCd: 0,
+    bossAbilityCd: spec.isBoss ? 5.5 : 0,
+    tempArmor: 0,
+    tempArmorT: 0,
+    hasteT: 0,
   });
 }
 
@@ -357,8 +374,11 @@ export function killEnemy(S: GameState, e: EnemyUnit, tower: GemCell | null): vo
   e.dead = true;
   const bonusGold = e.midasT > 0 ? Math.max(1, Math.round(e.bounty * e.midasMult)) : 0;
   const bonus = Math.round(e.bounty * 0.3 * (tower?.gifts?.idol || 0));
-  S.report.extraGold += bonus;
-  const totalGold = e.bounty + bonusGold + bonus;
+  const leyBonus = isNearLeyline(S.terrain, e.x, e.y)
+    ? Math.max(1, Math.round(e.bounty * LEYLINE_GOLD_MULT))
+    : 0;
+  S.report.extraGold += bonus + leyBonus;
+  const totalGold = e.bounty + bonusGold + bonus + leyBonus;
   if ((S.field.counts.emerald || 0) >= 3 && e.poisons.length) {
     const poison = e.poisons.reduce((a, b) => (a.dps > b.dps ? a : b));
     forEachEnemyInRadius(S, e.x, e.y, 2.4, (t) => {
@@ -380,7 +400,7 @@ export function killEnemy(S: GameState, e: EnemyUnit, tower: GemCell | null): vo
     e.x,
     e.y,
     e.fly ? 1.65 : 0.4,
-    e.isBoss ? '#ff9ea8' : e.midasT > 0 ? '#ffe58a' : e.fly ? '#9ecdf7' : '#e6dfd0',
+    e.isBoss ? '#ff9ea8' : leyBonus ? '#6effb8' : e.midasT > 0 ? '#ffe58a' : e.fly ? '#9ecdf7' : '#e6dfd0',
     e.isBoss ? 26 : 6,
   );
   if (e.isBoss) {
@@ -394,11 +414,11 @@ export function killEnemy(S: GameState, e: EnemyUnit, tower: GemCell | null): vo
       x: e.x,
       y: e.y,
       z: e.fly ? 1.8 : 0.7,
-      text: `+${fmtNum(totalGold)}g${bonusGold ? '✦' : ''}`,
-      col: bonusGold ? '#fff0a6' : '#f0ca72',
+      text: `+${fmtNum(totalGold)}g${leyBonus ? '◆' : bonusGold ? '✦' : ''}`,
+      col: leyBonus ? '#7dffbe' : bonusGold ? '#fff0a6' : '#f0ca72',
       life: 0.75,
       maxLife: 0.75,
-      big: e.isBoss || bonusGold > 0,
+      big: e.isBoss || bonusGold > 0 || leyBonus > 0,
     });
   }
   if (e.mirrorMark) detonateMirror(S, e);
@@ -408,8 +428,204 @@ export function killEnemy(S: GameState, e: EnemyUnit, tower: GemCell | null): vo
     addDecal(S, e.x, e.y, 1.5, 'acid');
     forEachEnemyInRadius(S, e.x, e.y, 2.4, o => {
       addPoison(S, o, pm.dps, 4.5, pm.tower, pm);
-      applyDamage(S, o, pm.burst, pm.tower, { pure: true, silent: true });
+      applyDamage(S, o, pm.burst, pm.tower, { pure: true, silent: true, noReact: true });
     });
+  }
+}
+
+function isFireSource(g: GemCell): boolean {
+  if (g.elem === 'ruby' || g.elem === 'amber') return true;
+  if (!g.specId) return false;
+  const sp = SPECIALS[g.specId];
+  return !!(
+    sp.burnDps ||
+    sp.solarMeteor ||
+    sp.sigil === 'lava' ||
+    sp.id === 'crimson_supernova' ||
+    sp.id === 'amber_guillotine' ||
+    sp.id === 'solar_amber_dynasty' ||
+    sp.id === 'immortal_sovereign'
+  );
+}
+
+function isShockSource(g: GemCell): boolean {
+  if (g.elem === 'topaz') return true;
+  if (!g.specId) return false;
+  const sp = SPECIALS[g.specId];
+  return !!(sp.chain || sp.stormCloud || sp.doomCloud || sp.sigil === 'storm');
+}
+
+function isVoidCrushSource(g: GemCell): boolean {
+  if (g.elem === 'onyx') return true;
+  if (!g.specId) return false;
+  const sp = SPECIALS[g.specId];
+  return !!(sp.crushPct || sp.stunT || sp.sigil === 'abyss' || sp.sigil === 'soul');
+}
+
+function recordReaction(S: GameState, kind: ReactionKind, dmg: number): void {
+  S.report.reactions++;
+  S.report.reactionCounts[kind]++;
+  S.report.reactionDmg += dmg;
+}
+
+const pendingEchoTowers = new Set<number>();
+
+function tryPrismEcho(S: GameState, tower: GemCell): void {
+  const rank = S.run.ranks.prism_echo || 0;
+  if (!rank) return;
+  const chance = Math.min(0.85, 0.2 + (rank - 1) * 0.12);
+  if (combatRnd(S) < chance) {
+    if (tower.cd > 0.02) {
+      tower.cd *= 0.65;
+    } else {
+      pendingEchoTowers.add(tower.id);
+    }
+  }
+}
+
+function triggerElementalReactions(
+  S: GameState,
+  e: EnemyUnit,
+  dealt: number,
+  tower: GemCell,
+  isCrit: boolean,
+): void {
+  if (dealt <= 0) return;
+  const catRank = S.run.ranks.catalyst || 0;
+  const reactMult = 1 + catRank * 0.55;
+  const cdScale = Math.pow(0.8, catRank);
+  let reacted = false;
+
+  // 1. Thermal Shatter (Ice + Fire): AoE steam burst + armor shred
+  if (e.slowT > 0 && e.shatterCd <= 0 && isFireSource(tower)) {
+    e.shatterCd = 2.2 * cdScale;
+    reacted = true;
+    const blast = dealt * 0.65 * reactMult;
+    let total = 0;
+    spawnRing(S, e.x, e.y, '#ff8b42', 2.1, 0.36);
+    spawnRing(S, e.x, e.y, '#70e8ff', 1.4, 0.28);
+    forEachEnemyInRadius(S, e.x, e.y, 2.1, o => {
+      addShred(S, o, 8, 4.0);
+      total += applyDamage(S, o, blast, tower, { pure: true, silent: true, noReact: true });
+    });
+    recordReaction(S, 'shatter', total);
+    if (S.floats.length < 48) {
+      S.floats.push({ x: e.x, y: e.y, z: 1.2, text: '热寂碎裂!', col: '#ffae70', life: 0.78, maxLife: 0.78, big: false });
+    }
+  }
+
+  // 2. Plague Conduct (Poison + Lightning): Chain shock & spread strongest poison
+  if (e.poisons.length > 0 && e.conductCd <= 0 && isShockSource(tower)) {
+    e.conductCd = 2.4 * cdScale;
+    reacted = true;
+    const bestP = e.poisons.reduce((a, b) => (a.dps > b.dps ? a : b));
+    const shock = dealt * 0.55 * reactMult;
+    const seen = new Set<number>([e.id]);
+    let cur = e;
+    let total = 0;
+    for (let hop = 0; hop < 2; hop++) {
+      const next = findNearestUnvisited(S, cur.x, cur.y, 3.6, seen);
+      if (!next) break;
+      seen.add(next.id);
+      spawnBeam(S, {
+        x1: cur.x,
+        y1: cur.y,
+        z1: cur.fly ? 1.65 : 0.5,
+        x2: next.x,
+        y2: next.y,
+        z2: next.fly ? 1.65 : 0.5,
+        col: '#9eff7a',
+        core: '#ffffff',
+        w: 2.1,
+        life: 0.2,
+        maxLife: 0.2,
+        jagged: true,
+      });
+      addPoison(S, next, bestP.dps * 0.75, 3.5, tower);
+      total += applyDamage(S, next, shock, tower, { pure: true, silent: true, noReact: true });
+      cur = next;
+    }
+    if (total === 0 && !e.dead) {
+      total += applyDamage(S, e, shock * 0.7, tower, { pure: true, silent: true, noReact: true });
+    }
+    recordReaction(S, 'conduct', total);
+    if (S.floats.length < 48) {
+      S.floats.push({ x: e.x, y: e.y, z: 1.25, text: '瘟疫感电!', col: '#a8ff8a', life: 0.78, maxLife: 0.78, big: false });
+    }
+  }
+
+  // 3. Shatter Pierce (Armor Shred + Crit): Prismatic lance pierces to nearby enemies
+  if (isCrit && e.shredT > 0 && e.armor - e.shred <= 4 && e.pierceCd <= 0) {
+    e.pierceCd = 2.0 * cdScale;
+    reacted = true;
+    const lance = dealt * 0.6 * reactMult;
+    const seen = new Set<number>([e.id]);
+    let total = 0;
+    for (let k = 0; k < 2; k++) {
+      const next = findNearestUnvisited(S, e.x, e.y, 4.2, seen);
+      if (!next) break;
+      seen.add(next.id);
+      spawnBeam(S, {
+        x1: e.x,
+        y1: e.y,
+        z1: e.fly ? 1.65 : 0.5,
+        x2: next.x,
+        y2: next.y,
+        z2: next.fly ? 1.65 : 0.5,
+        col: '#fff2a6',
+        core: '#ffffff',
+        w: 2.3,
+        life: 0.22,
+        maxLife: 0.22,
+      });
+      total += applyDamage(S, next, lance, tower, { pure: true, silent: true, noReact: true });
+    }
+    if (total === 0 && !e.dead) {
+      total += applyDamage(S, e, lance * 0.5, tower, { pure: true, silent: true, noReact: true });
+    }
+    recordReaction(S, 'pierce', total);
+    if (S.floats.length < 48) {
+      S.floats.push({ x: e.x, y: e.y, z: 1.3, text: '碎晶穿刺!', col: '#fff2a6', life: 0.78, maxLife: 0.78, big: false });
+    }
+  }
+
+  // 4. Eclipse Collapse (Lunar Mark + Void/Crush/Stun): Pull nearby non-boss enemies together + void pulse
+  if (e.lunarT > 0 && e.collapseCd <= 0 && isVoidCrushSource(tower)) {
+    e.collapseCd = 2.6 * cdScale;
+    reacted = true;
+    const pulse = dealt * 0.6 * reactMult;
+    let total = 0;
+    spawnRing(S, e.x, e.y, '#d08cff', 2.8, 0.38);
+    const maxDist = S.route ? S.route.cells.length - 1 : 74;
+    forEachEnemyInRadius(S, e.x, e.y, 2.8, o => {
+      if (!o.isBoss && o.id !== e.id && !o.fly && o.unstoppable <= 0) {
+        o.dist = Math.max(0, Math.min(maxDist - 0.1, o.dist + (e.dist - o.dist) * 0.5));
+      }
+      addStun(o, 0.35);
+      total += applyDamage(S, o, pulse, tower, { pure: true, silent: true, noReact: true });
+    });
+    recordReaction(S, 'collapse', total);
+    if (S.floats.length < 48) {
+      S.floats.push({ x: e.x, y: e.y, z: 1.25, text: '日食坍缩!', col: '#deb0ff', life: 0.78, maxLife: 0.78, big: false });
+    }
+  }
+
+  if (reacted) {
+    // Singularity Spell Synergy: enemies inside a reactionEcho zone suffer +30% void resonance aftershock
+    for (let zi = 0; zi < S.zones.length; zi++) {
+      const z = S.zones[zi];
+      if (!z.reactionEcho) continue;
+      const dx = e.x - z.x;
+      const dy = e.y - z.y;
+      if (dx * dx + dy * dy <= z.r * z.r) {
+        const echoDmg = dealt * 0.3 * reactMult;
+        const extra = applyDamage(S, e, echoDmg, tower, { pure: true, silent: true, noReact: true });
+        S.report.reactionDmg += extra;
+        spawnRing(S, e.x, e.y, '#c98aff', 1.6, 0.28);
+        break;
+      }
+    }
+    tryPrismEcho(S, tower);
   }
 }
 
@@ -424,6 +640,7 @@ export function applyDamage(
     isCrit?: boolean;
     silent?: boolean;
     noMirror?: boolean;
+    noReact?: boolean;
     execPct?: number;
     execBoss?: number;
   } = {},
@@ -431,13 +648,28 @@ export function applyDamage(
   if (!e || e.dead || e.invulnerable > 0) return 0;
   const gifts = tower?.gifts;
   let d = raw;
+  // Mechanical evolution: Sun Focus ramps consecutive hits on the same target (+8%/stack, max +80%)
+  if (tower?.path === 'sun' && !opts.silent && !opts.fractional && !opts.noReact) {
+    if (tower.focusTargetId === e.id) {
+      tower.focusStacks = Math.min(10, (tower.focusStacks || 0) + 1);
+    } else {
+      tower.focusTargetId = e.id;
+      tower.focusStacks = 0;
+    }
+    if (tower.focusStacks > 0) {
+      d *= 1 + tower.focusStacks * 0.08;
+    }
+  }
   if (opts.pure && warded(e)) {
     if (!gifts?.eye) return 0;
     d *= 0.5 * gifts.eye;
   }
   if (gifts?.abyss && (e.trait || e.isBoss)) d *= 1 + 0.25 * gifts.abyss;
   if (gifts?.lava && !opts.fractional) addShred(S, e, 12 * gifts.lava, 4);
-  if (!opts.pure) d *= armorFactor(e.armor - (e.shredT > 0 ? e.shred : 0));
+  if (!opts.pure) {
+    const effArmor = e.armor + (e.tempArmorT > 0 ? e.tempArmor : 0) - (e.shredT > 0 ? e.shred : 0);
+    d *= armorFactor(effArmor);
+  }
   if (e.ampT > 0) d *= 1 + e.amp;
   d = Math.max(1, d);
   if (e.isBoss) d *= 1 + S.run.ranks.hunter * 0.25;
@@ -493,6 +725,7 @@ export function applyDamage(
   if (!opts.noMirror && e.mirrorMark) e.mirrorMark.stored += dealt;
 
   if (opts.isCrit) {
+    if (tower && !opts.silent) tryPrismEcho(S, tower);
     Sound.hit(tower?.specId || tower?.elem || 'diamond', true);
     if (S.floats.length < 48) {
       S.floats.push({
@@ -540,7 +773,12 @@ export function applyDamage(
       spawnRing(S, e.x, e.y, '#c490ff', 2.0, 0.4);
     }
   }
-  if (e.hp <= 0.001 && !e.dead) killEnemy(S, e, tower);
+  const killedNow = e.hp <= 0.001 && !e.dead;
+  if (killedNow) killEnemy(S, e, tower);
+
+  if (tower && !opts.noReact && !opts.fractional && dealt > 0) {
+    triggerElementalReactions(S, e, dealt, tower, !!opts.isCrit);
+  }
   return dealt;
 }
 
@@ -831,14 +1069,76 @@ function auxiliaryVolley(S: GameState, g: GemCell, p: EnemyUnit, base: number) {
   }
 }
 
+function triggerEvolutionPerk(
+  S: GameState,
+  g: GemCell,
+  st: ReturnType<typeof gemStat>,
+  gx: number,
+  gy: number,
+  focus: EnemyUnit | undefined,
+): void {
+  if (g.path === 'tide' && g.shotsFired > 0 && g.shotsFired % 3 === 0 && focus) {
+    const seen = new Set<number>([focus.id]);
+    const side = findNearestUnvisited(S, focus.x, focus.y, 3.2, seen);
+    if (side) {
+      spawnBeam(S, {
+        x1: focus.x,
+        y1: focus.y,
+        z1: focus.fly ? 1.65 : 0.45,
+        x2: side.x,
+        y2: side.y,
+        z2: side.fly ? 1.65 : 0.45,
+        col: '#78e6ff',
+        core: '#ffffff',
+        w: 1.7,
+        life: 0.16,
+        maxLife: 0.16,
+      });
+      applyDamage(S, side, st.dmg * 0.55, g, { silent: true });
+    }
+  } else if (g.path === 'sky' && g.shotsFired > 0 && g.shotsFired % 4 === 0) {
+    spawnRing(S, gx, gy, '#d2acff', 3.5, 0.3);
+    const kept = keptGemsFast(S);
+    const r2 = 3.5 * 3.5;
+    for (let i = 0; i < kept.length; i++) {
+      const o = kept[i];
+      if (o.id === g.id || o.cd <= 0.02) continue;
+      const dx = gxOf(o.c) + 0.5 - gx;
+      const dy = gyOf(o.c) + 0.5 - gy;
+      if (dx * dx + dy * dy <= r2) {
+        o.cd *= 0.8;
+      }
+    }
+    if (focus && !focus.dead) {
+      if (focus.slowT > 0) focus.slowT += 0.6;
+      if (focus.shredT > 0) focus.shredT += 0.6;
+      if (focus.ampT > 0) focus.ampT += 0.6;
+      if (focus.lunarT > 0) focus.lunarT += 0.6;
+      if (focus.burnT > 0) focus.burnT += 0.6;
+    }
+  }
+}
+
 function fireTowerWithStat(S: GameState, g: GemCell, st: ReturnType<typeof gemStat>): boolean {
   const gx = gxOf(g.c) + 0.5;
   const gy = gyOf(g.c) + 0.5;
   const gz = g.specId ? 1.15 : 0.45 + g.q * 0.16;
-  const canAssist = g.gifts?.cup || g.gifts?.compass || g.gifts?.storm || (S.field.counts.amethyst || 0) >= 4;
-  const focus = canAssist ? acquireTargets(S, g, st.range, 1)[0] : undefined;
+  const needFocus =
+    g.path === 'tide' ||
+    g.path === 'sky' ||
+    g.gifts?.cup ||
+    g.gifts?.compass ||
+    g.gifts?.storm ||
+    (S.field.counts.amethyst || 0) >= 4;
+  const focus = needFocus ? acquireTargets(S, g, st.range, 1)[0] : undefined;
   const fired = shoot(S, g, st, gx, gy, gz);
-  if (fired && focus) auxiliaryVolley(S, g, focus, st.dmg);
+  if (fired) {
+    if (!g.specId) g.shotsFired = (g.shotsFired || 0) + 1;
+    if (focus) auxiliaryVolley(S, g, focus, st.dmg);
+    if (g.path === 'tide' || g.path === 'sky') {
+      triggerEvolutionPerk(S, g, st, gx, gy, focus);
+    }
+  }
   return fired;
 }
 
@@ -2102,6 +2402,7 @@ export function freezeEndSnapshot(S: GameState, win: boolean): void {
   S.endSnapshot = {
     win,
     diffName: ECO.diff[S.diff].name,
+    guardianName: GUARDIANS[S.run.guardian].name,
     wave: S.wave,
     maxSteps: S.maxSteps,
     totalDmg: S.totalDmg,
@@ -2128,6 +2429,7 @@ export function stepSim(S: GameState, dt: number): boolean {
   if (S.phase === 'COMBAT') S.soulCd = Math.max(0, S.soulCd - dt);
   if (S.spellCd.overdrive > 0) S.spellCd.overdrive = Math.max(0, S.spellCd.overdrive - cooldown);
   if (S.spellCd.orbital > 0) S.spellCd.orbital = Math.max(0, S.spellCd.orbital - cooldown);
+  if (S.spellCd.singularity > 0) S.spellCd.singularity = Math.max(0, S.spellCd.singularity - cooldown);
 
   const qSpeedMul = 1 + Math.min(2.2, S.minerEffLv * 0.04);
   for (const d of S.quarryDrones) {
@@ -2150,6 +2452,7 @@ export function stepSim(S: GameState, dt: number): boolean {
       const c = keptAnim[i];
       if (c.dropAnim > 0) c.dropAnim = Math.max(0, c.dropAnim - dt * 4.5);
       if (c.recoil > 0) c.recoil = Math.max(0, c.recoil - dt * 8);
+      if (c.suppressedT && c.suppressedT > 0) c.suppressedT = Math.max(0, c.suppressedT - dt);
       c.spin += dt * (c.specId ? 0.95 : c.q >= 3 ? 0.55 : 0.18) * spinMul;
     }
   } else {
@@ -2259,7 +2562,7 @@ export function stepSim(S: GameState, dt: number): boolean {
             });
             if (z.slow) addSlow(v, z.slow, 1.4, z.tower);
             if (z.stunT && combatRnd(S) < 0.42) addStun(v, z.stunT);
-            if (z.mirrorPct) addMirror(v, z.mirrorPct, z.mirrorDur!, z.mirrorRad!, z.mirrorBase!, z.tower);
+            if (z.mirrorPct && z.tower) addMirror(v, z.mirrorPct, z.mirrorDur!, z.mirrorRad!, z.mirrorBase!, z.tower);
             applyDamage(S, v, z.zapDmg || 50, z.tower, { pure: isDoom, silent: true });
           }
         }
@@ -2268,6 +2571,10 @@ export function stepSim(S: GameState, dt: number): boolean {
       forEachEnemyInRadius(S, z.x, z.y, z.r, (e) => {
         if (z.slow) addSlow(e, z.slow, 0.35, z.tower);
         if (z.shred) addShred(S, e, z.shred, 1.5);
+        if (z.amp) addAmp(e, z.amp, 0.45);
+        if (z.pull && !e.isBoss && !e.fly && e.unstoppable <= 0) {
+          e.dist = Math.max(0, e.dist - 1.4 * dt);
+        }
         if (z.dps) applyDamage(S, e, z.dps * dt, z.tower, { pure: z.kind !== 'solar', silent: true });
       });
     }
@@ -2332,6 +2639,92 @@ export function stepSim(S: GameState, dt: number): boolean {
     }
     if (e.rewindCd > 0) e.rewindCd -= dt;
     if (e.kbCd > 0) e.kbCd -= dt;
+    if (e.shatterCd > 0) e.shatterCd = Math.max(0, e.shatterCd - dt);
+    if (e.conductCd > 0) e.conductCd = Math.max(0, e.conductCd - dt);
+    if (e.pierceCd > 0) e.pierceCd = Math.max(0, e.pierceCd - dt);
+    if (e.collapseCd > 0) e.collapseCd = Math.max(0, e.collapseCd - dt);
+    if (e.wallTickCd > 0) e.wallTickCd = Math.max(0, e.wallTickCd - dt);
+    if (e.tempArmorT > 0) {
+      e.tempArmorT -= dt;
+      if (e.tempArmorT <= 0) e.tempArmor = 0;
+    }
+    if (e.hasteT > 0) e.hasteT = Math.max(0, e.hasteT - dt);
+
+    // Phase 2: Differentiated Boss Signature Skills (active combat timer, preserves phase-transition invariants)
+    if (e.isBoss && !e.dead && e.invulnerable <= 0) {
+      e.bossAbilityCd -= dt;
+      if (e.bossAbilityCd <= 0) {
+        const sig = bossSignatureForWave(S.wave);
+        e.bossAbilityCd = sig.cd;
+        if (sig.id === 'colossus') {
+          e.tempArmor = 8;
+          e.tempArmorT = 3.0;
+          const keptList = keptGemsFast(S);
+          let nearest: GemCell | null = null;
+          let bestD2 = 49;
+          for (let ti = 0; ti < keptList.length; ti++) {
+            const g = keptList[ti];
+            const dx = gxOf(g.c) + 0.5 - e.x;
+            const dy = gyOf(g.c) + 0.5 - e.y;
+            const d2 = dx * dx + dy * dy;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              nearest = g;
+            }
+          }
+          if (nearest) {
+            nearest.cd = Math.max(nearest.cd, 0.7);
+            spawnBeam(S, {
+              x1: e.x, y1: e.y, z1: 1.0,
+              x2: gxOf(nearest.c) + 0.5, y2: gyOf(nearest.c) + 0.5, z2: 0.9,
+              col: '#ffb86b', core: '#ffffff', w: 2.4, life: 0.28, maxLife: 0.28,
+            });
+          }
+          spawnRing(S, e.x, e.y, '#ffb86b', 2.4, 0.42);
+        } else if (sig.id === 'arbiter') {
+          const maxD = pathCells.length - 1;
+          e.dist = Math.min(maxD - 1.5, e.dist + 2.2);
+          e.slow = 0;
+          e.slowT = 0;
+          spawnPillar(S, e.x, e.y, '#c98aff', 1.4, 0.45);
+          spawnRing(S, e.x, e.y, '#c98aff', 2.2, 0.4);
+        } else if (sig.id === 'starwatcher') {
+          e.shield = (e.shield || 0) + Math.round(e.maxHp * 0.06);
+          forEachEnemyInRadius(S, e.x, e.y, 3.2, o => {
+            if (!o.isBoss) o.hasteT = Math.max(o.hasteT, 1.8);
+          });
+          spawnRing(S, e.x, e.y, '#6ce8ff', 3.2, 0.45);
+        } else {
+          // primordial: polarity armor + suppress nearby towers' fire rate by 20% for 2.5s
+          e.tempArmor = 10;
+          e.tempArmorT = 2.5;
+          const keptList = keptGemsFast(S);
+          for (let ti = 0; ti < keptList.length; ti++) {
+            const g = keptList[ti];
+            const dx = gxOf(g.c) + 0.5 - e.x;
+            const dy = gyOf(g.c) + 0.5 - e.y;
+            if (dx * dx + dy * dy <= 4.5 * 4.5) {
+              g.suppressedT = Math.max(g.suppressedT || 0, 2.5);
+            }
+          }
+          spawnRing(S, e.x, e.y, '#ff6e94', 4.5, 0.48);
+          spawnRing(S, e.x, e.y, '#c98aff', 2.6, 0.36);
+        }
+        if (S.floats.length < 48) {
+          S.floats.push({
+            x: e.x,
+            y: e.y,
+            z: 1.75,
+            text: `${sig.icon} ${sig.name}!`,
+            col: sig.col,
+            life: 1.0,
+            maxLife: 1.0,
+            big: true,
+          });
+        }
+      }
+    }
+
     if (e.mirrorMark) {
       e.mirrorMark.t -= dt;
       if (e.mirrorMark.t <= 0) detonateMirror(S, e);
@@ -2339,6 +2732,66 @@ export function stepSim(S: GameState, dt: number): boolean {
     if (e.dead) {
       S.enemies.splice(i, 1);
       continue;
+    }
+
+    // Rule-bending relic: Elemental Walls (废石点睛) apply residual elemental debuffs to adjacent ground enemies
+    if (S.run.ranks.elem_wall > 0 && !e.fly && e.wallTickCd <= 0) {
+      const ex = Math.max(0, Math.min(N - 1, e.x | 0));
+      const ey = Math.max(0, Math.min(N - 1, e.y | 0));
+      const rank = S.run.ranks.elem_wall;
+      let triggered = false;
+      const dirs: [number, number][] = [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ];
+      for (let d = 0; d < 4; d++) {
+        const nx = ex + dirs[d][0];
+        const ny = ey + dirs[d][1];
+        if (nx < 0 || nx >= N || ny < 0 || ny >= N) continue;
+        const cell = S.cells[at(nx, ny)];
+        if (cell?.type !== 'WALL' || !cell.elem) continue;
+        triggered = true;
+        switch (cell.elem) {
+          case 'sapphire':
+            addSlow(e, Math.min(0.45, 0.22 + 0.08 * (rank - 1)), 1.4, null);
+            break;
+          case 'amethyst':
+            addPoison(S, e, (12 + S.wave * 3.2) * rank, 3.0, null);
+            break;
+          case 'ruby': {
+            const bDps = (14 + S.wave * 3.5) * rank;
+            if (bDps >= e.burnDps || e.burnT <= 0) {
+              e.burnDps = bDps;
+              e.burnT = Math.max(e.burnT, 2.2);
+              e.burnTower = null;
+            }
+            break;
+          }
+          case 'topaz':
+          case 'emerald':
+            addShred(S, e, 5 + 3 * rank, 3.0);
+            break;
+          case 'pearl':
+            addLunar(e, 0.14 + 0.06 * (rank - 1), 2.8);
+            break;
+          case 'onyx':
+          case 'diamond':
+            addAmp(e, 0.1 + 0.05 * (rank - 1), 2.2);
+            break;
+          case 'amber':
+          case 'opal':
+            addMidas(S, e, 0.25 + 0.12 * (rank - 1), 3.0);
+            break;
+        }
+      }
+      if (triggered) {
+        e.wallTickCd = 1.05;
+        if (S.effects > 0 && S.rings.length < 36) {
+          spawnRing(S, e.x, e.y, '#9be8ff', 0.72, 0.22);
+        }
+      }
     }
 
     if (e.regen && e.hp < e.maxHp) {
@@ -2364,20 +2817,29 @@ export function stepSim(S: GameState, dt: number): boolean {
       continue;
     }
 
-    if (e.stunT <= 0) e.dist += e.speed * (1 - e.slow) * dt * (e.trait === 'rush' && e.age % 5 < 1 ? 2.5 : 1);
+    if (e.stunT <= 0) {
+      const hasteMul = e.hasteT > 0 ? 1.3 : 1;
+      e.dist +=
+        e.speed *
+        (1 - e.slow) *
+        dt *
+        hasteMul *
+        (e.trait === 'rush' && e.age % 5 < 1 ? 2.5 : 1);
+    }
     let leaked = false;
     if (e.fly) {
-      if (e.dist >= AIR_SEG.len) leaked = true;
+      const air = stateAirSeg(S);
+      if (e.dist >= air.len) leaked = true;
       else {
         let seg = 1;
-        while (seg < 3 && e.dist > AIR_SEG.cum[seg]) seg++;
-        const a = AIR_SEG.pts[seg - 1];
-        const b = AIR_SEG.pts[seg];
-        const f = (e.dist - AIR_SEG.cum[seg - 1]) / (AIR_SEG.cum[seg] - AIR_SEG.cum[seg - 1]);
+        while (seg < 3 && e.dist > air.cum[seg]) seg++;
+        const a = air.pts[seg - 1];
+        const b = air.pts[seg];
+        const f = (e.dist - air.cum[seg - 1]) / (air.cum[seg] - air.cum[seg - 1]);
         e.x = a[0] + (b[0] - a[0]) * f;
         e.y = a[1] + (b[1] - a[1]) * f;
         e.ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
-        e.left = AIR_SEG.len - e.dist;
+        e.left = air.len - e.dist;
       }
     } else {
       const maxD = pathCells.length - 1;
@@ -2414,10 +2876,11 @@ export function stepSim(S: GameState, dt: number): boolean {
       S.lives = Math.max(0, S.lives - loss);
       S.shake = Math.max(S.shake, e.isBoss ? 12 : 4);
       Sound.leak();
-      spawnRing(S, WAY[3].x + 0.5, WAY[3].y + 0.5, '#e35d6a', 2.0, 0.45);
+      const endWp = stateWaypoints(S)[3];
+      spawnRing(S, endWp.x + 0.5, endWp.y + 0.5, '#e35d6a', 2.0, 0.45);
       S.floats.push({
-        x: WAY[3].x + 0.5,
-        y: WAY[3].y + 0.5,
+        x: endWp.x + 0.5,
+        y: endWp.y + 0.5,
         z: 1.0,
         text: `−${loss} 命`,
         col: '#ff8a94',
@@ -2426,6 +2889,7 @@ export function stepSim(S: GameState, dt: number): boolean {
         big: true,
       });
       if (S.lives <= 0) {
+        pendingEchoTowers.clear();
         S.phase = 'DEFEAT';
         S.enemies = [];
         S.queue = [];
@@ -2451,6 +2915,9 @@ export function stepSim(S: GameState, dt: number): boolean {
       if (fireTowerWithStat(S, g, st)) {
         const interval = 1 / st.rate;
         g.cd = Math.max(g.cd, interval >= dt ? Math.max(0, Math.min(g.cd, 0) + interval) : interval);
+        if (pendingEchoTowers.delete(g.id)) {
+          g.cd *= 0.65;
+        }
       }
     }
   }
@@ -2481,11 +2948,29 @@ export function stepSim(S: GameState, dt: number): boolean {
   }
 
   if (!S.queue.length && !S.enemies.length && S.phase === 'COMBAT') {
+    pendingEchoTowers.clear();
     S.shots = [];
     S.zones = [];
     const totalInc = totalWaveClearIncome(S);
     S.gold += totalInc;
     S.earnedGold += totalInc;
+    let prospectorBonus = 0;
+    if (S.run.guardian === 'prospector' && S.wave % 4 === 0) {
+      prospectorBonus = Math.round(S.miners * ECO.minerYield(S.minerEffLv) * 0.25) + 30;
+      S.gold += prospectorBonus;
+      S.earnedGold += prospectorBonus;
+      S.swapCharges++;
+      S.floats.push({
+        x: -2.2,
+        y: 12.2,
+        z: 1.5,
+        text: `矿脉红利 +${fmtNum(prospectorBonus)}金 +1换位`,
+        col: '#7efce8',
+        life: 1.5,
+        maxLife: 1.5,
+        big: true,
+      });
+    }
     let healSum = Math.round(2 * (S.field.global.tree || 0));
     for (const t of keptGems(S)) {
       if (t.specId && SPECIALS[t.specId].waveHeal) healSum += SPECIALS[t.specId].waveHeal!;
@@ -2495,9 +2980,10 @@ export function stepSim(S: GameState, dt: number): boolean {
       S.lives = Math.min(lifeCap(S), S.lives + healSum);
       S.report.healed += S.lives - before;
       if (S.lives > before) {
+        const endWp = stateWaypoints(S)[3];
         S.floats.push({
-          x: WAY[3].x + 0.5,
-          y: WAY[3].y + 0.5,
+          x: endWp.x + 0.5,
+          y: endWp.y + 0.5,
           z: 1.2,
           text: `+${S.lives - before} 命`,
           col: '#7efce8',
@@ -2517,12 +3003,89 @@ export function stepSim(S: GameState, dt: number): boolean {
       maxLife: 1.35,
       big: true,
     });
+    let contractSummary = '';
+    const activeContract = S.run.contract;
+    if (activeContract !== 'none') {
+      if (activeContract === 'haste_bounty') {
+        const extra = Math.round(totalInc * 0.35);
+        S.gold += extra;
+        S.earnedGold += extra;
+        if (S.lives < lifeCap(S)) {
+          S.lives = Math.min(lifeCap(S), S.lives + 1);
+          S.report.healed++;
+        }
+        contractSummary = ` · ⚡疾风赏金+${fmtNum(extra)}金`;
+      } else if (activeContract === 'iron_trial') {
+        S.swapCharges++;
+        contractSummary = ' · 🛡重甲试炼+1换位';
+      } else if (activeContract === 'swarm_surge') {
+        const keptNow = keptGems(S);
+        if (keptNow.length > 0) {
+          const target = keptNow[Math.floor(S.rnd() * keptNow.length)];
+          target.star = (target.star || 0) + 1;
+          contractSummary = ` · 🌊群潮赏赐【${gemStat(S, target).name}】+1★`;
+          spawnRing(S, gxOf(target.c) + 0.5, gyOf(target.c) + 0.5, '#ffe082', 2.0, 0.5);
+        } else {
+          S.gold += 180;
+          S.earnedGold += 180;
+          contractSummary = ' · 🌊群潮赏金+180金';
+        }
+      } else if (activeContract === 'elite_hunt') {
+        S.run.contractDmgBonus++;
+        const bonus = Math.round(150 * (1 + S.wave * 0.15));
+        S.gold += bonus;
+        S.earnedGold += bonus;
+        contractSummary = ` · ☠讨伐战勋+2%伤/+${fmtNum(bonus)}金`;
+      }
+      S.run.contractWins++;
+      S.run.contractCds[activeContract] = CONTRACTS[activeContract].cooldown + 1;
+      S.run.contract = 'none';
+    }
+    for (const cid of PICKABLE_CONTRACT_IDS) {
+      if (S.run.contractCds[cid] > 0) S.run.contractCds[cid]--;
+    }
+
+    let surgeNote = '';
+    if (S.wave === 8 || S.wave === 15 || (S.endless && S.wave % 10 === 0)) {
+      S.terraformCharges++;
+      surgeNote += ' · ✦获赠地脉令+1';
+    }
+    if (S.wave % 6 === 0) {
+      const surge = triggerTerrainSurge(
+        S.terrain,
+        S.route?.cells || [],
+        c => S.cells[c] !== null,
+        S.rnd,
+        S.mapId,
+      );
+      if (surge) {
+        const def = TERRAIN_DEFS[surge.kind];
+        const sx = gxOf(surge.cell) + 0.5;
+        const sy = gyOf(surge.cell) + 0.5;
+        spawnRing(S, sx, sy, def.col, 2.6, 0.7);
+        S.floats.push({
+          x: sx,
+          y: sy,
+          z: 1.5,
+          text: `地脉涌现·${def.name}!`,
+          col: def.col,
+          life: 1.5,
+          maxLife: 1.5,
+          big: true,
+        });
+        surgeNote += ` · 地脉潮汐:${coordLabel(surge.cell)}涌现${def.name}`;
+      }
+    }
+
     const mvp = keptGems(S)
       .filter(g => g.waveDmg > 0)
       .sort((a, b) => b.waveDmg - a.waveDmg)[0];
     if (mvp) mvp.mvp = (mvp.mvp || 0) + 1;
     if (invest(S)) syncQuarryDrones(S);
-    if (S.wave % 5 === 0) offerBlessings(S);
+    if (S.wave % 5 === 0) {
+      S.swapCharges++;
+      offerBlessings(S);
+    }
     Sound.clear();
     if (S.wave === 20 && !S.endless) {
       S.phase = 'VICTORY';
@@ -2531,7 +3094,7 @@ export function stepSim(S: GameState, dt: number): boolean {
     } else {
       pushToast(
         S,
-        `第 ${S.wave} 波守住！+${fmtNum(totalInc)}金${S.report.healed ? ` · 回+${S.report.healed}命` : ''}${mvp ? ` · MVP【${gemStat(S, mvp).name}】累计+${mvp.mvp * 10}%` : ''}`,
+        `第 ${S.wave} 波守住！+${fmtNum(totalInc + prospectorBonus)}金${prospectorBonus ? ' (含矿脉红利)' : ''}${contractSummary}${surgeNote}${S.report.healed ? ` · 回+${S.report.healed}命` : ''}${mvp ? ` · MVP【${gemStat(S, mvp).name}】累计+${mvp.mvp * 10}%` : ''}`,
         'good',
       );
       S.wave++;

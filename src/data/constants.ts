@@ -98,6 +98,7 @@ export const ECO = {
   spells: {
     overdrive: { cost: 90, cd: 18, dur: 8 },
     orbital: { cost: 160, cd: 22, rad: 4.2 },
+    singularity: { cost: 160, cd: 26, dur: 3.5, rad: 3.4 },
   },
   diff: [
     { name: '休闲', hpMult: 0.72 },

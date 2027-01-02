@@ -1,5 +1,5 @@
 import * as T from 'three';
-import { N, WAY } from '../data/constants';
+import { N } from '../data/constants';
 import { mulberry } from '../sim/state';
 
 export interface CourtTextureSet {
@@ -208,25 +208,6 @@ export function courtTextures(): CourtTextureSet {
       const px = j * unit;
       drawLine(c, [px - 11 * sc, 803 * sc, px, 789 * sc, px + 11 * sc, 803 * sc], brassHi, 3.2 * sc);
     }
-  }
-
-  // Waypoint sanctum glowing pads
-  for (const w of WAY) {
-    c.save();
-    rCtx.save();
-    c.translate((w.x - 11) * unit, (w.y - 11) * unit);
-    rCtx.translate((w.x - 11) * unit, (w.y - 11) * unit);
-    const aura = c.createRadialGradient(0, 0, 8 * sc, 0, 0, 126 * sc);
-    aura.addColorStop(0, w.col + 'a5');
-    aura.addColorStop(0.55, w.col + '28');
-    aura.addColorStop(1, w.col + '00');
-    c.fillStyle = aura;
-    c.fillRect(-126 * sc, -126 * sc, 252 * sc, 252 * sc);
-    drawRing(c, 55 * sc, w.col + 'c8', 3 * sc);
-    drawRing(c, 62 * sc, brassHi, 3 * sc);
-    drawRing(rCtx, 58 * sc, '#383838', 10 * sc);
-    c.restore();
-    rCtx.restore();
   }
 
   c.restore();

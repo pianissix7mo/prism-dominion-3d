@@ -1,4 +1,11 @@
 import { ECO } from '../data/constants';
+import {
+  PICKABLE_CONTRACT_IDS,
+  freshContractCds,
+  isContractId,
+  type ContractId,
+} from './contracts';
+import { isGuardianId, type GuardianId } from './guardians';
 import type { GameState, GemCell } from './state';
 
 export const blessings = {
@@ -8,13 +15,40 @@ export const blessings = {
   quarry: ['金脉', '每波矿金 +15%'],
   hunter: ['猎王', '对首领伤害 +25%'],
   harvest: ['丰收', '击杀赏金 +15%'],
+  // Rule-bending Relics (法则圣物)
+  ascetic: ['散财棱镜', '存款 <200g 时全塔暴击率 +25%、暴伤 +65%'],
+  labyrinth: ['曲径通幽', '迷宫超 100 步每 50 步增伤 +10%（上限+80%）；凿墙 +15g'],
+  elem_wall: ['废石点睛', '废石转为元素晶壁，贴壁敌军受灼烧/减速/破甲/毒蚀'],
+  catalyst: ['反应过载', '四大元素反应伤害 +55%，触发冷却 −20%'],
+  salvage: ['借壳转生', '融合或拆除塔积攒英魂，每 10 英魂全塔增伤 +3%'],
+  prism_echo: ['棱镜回响', '暴击或元素反应有 20%（每层+12%）立即缩减 35% 攻击冷却'],
 } as const;
 export type Blessing = keyof typeof blessings;
 export const blessingIds = Object.keys(blessings) as Blessing[];
+export const relicBlessingIds: Blessing[] = [
+  'ascetic',
+  'labyrinth',
+  'elem_wall',
+  'catalyst',
+  'salvage',
+  'prism_echo',
+];
+export const classicBlessingIds: Blessing[] = [
+  'power',
+  'haste',
+  'reach',
+  'quarry',
+  'hunter',
+  'harvest',
+];
+export function isRelicBlessing(id: Blessing): boolean {
+  return relicBlessingIds.includes(id);
+}
+
 export const paths = {
-  sun: ['烈焰', '伤害 +35%', '#ffb783'],
-  tide: ['潮汐', '攻速 +28%', '#78e6ff'],
-  sky: ['星轨', '射程 +1.2 格', '#d2acff'],
+  sun: ['烈焰·聚光', '伤+35% · 连击同目标每层+8%(最高+80%)', '#ffb783'],
+  tide: ['潮汐·散射', '速+28% · 每3击折射55%副棱光打击邻敌', '#78e6ff'],
+  sky: ['星轨·共振', '程+1.2 · 每4击脉冲减周围友塔20%冷却并延减益', '#d2acff'],
 } as const;
 export type Path = keyof typeof paths;
 export const pathIds = Object.keys(paths) as Path[];
@@ -31,12 +65,31 @@ export function overflow(baseRate: number, bonus: number) {
 
 export function freshRun() {
   return {
-    ranks: { power: 0, haste: 0, reach: 0, quarry: 0, hunter: 0, harvest: 0 },
+    ranks: {
+      power: 0,
+      haste: 0,
+      reach: 0,
+      quarry: 0,
+      hunter: 0,
+      harvest: 0,
+      ascetic: 0,
+      labyrinth: 0,
+      elem_wall: 0,
+      catalyst: 0,
+      salvage: 0,
+      prism_echo: 0,
+    },
     offers: [] as Blessing[],
     seed: 0,
     auto: false,
     reserve: 100,
     lastBuy: '',
+    guardian: 'none' as GuardianId,
+    salvageSouls: 0,
+    contract: 'none' as ContractId,
+    contractCds: freshContractCds(),
+    contractWins: 0,
+    contractDmgBonus: 0,
   };
 }
 export type Run = ReturnType<typeof freshRun>;
@@ -47,6 +100,21 @@ export function readRun(saved?: Run): Run {
   run.seed = saved.seed >>> 0;
   run.auto = saved.auto === true;
   if (Number.isSafeInteger(saved.reserve) && saved.reserve >= 0) run.reserve = saved.reserve;
+  if (isGuardianId(saved.guardian)) run.guardian = saved.guardian;
+  if (typeof saved.salvageSouls === 'number' && Number.isFinite(saved.salvageSouls) && saved.salvageSouls >= 0) {
+    run.salvageSouls = Math.floor(saved.salvageSouls);
+  }
+  if (isContractId(saved.contract)) run.contract = saved.contract;
+  for (const cid of PICKABLE_CONTRACT_IDS) {
+    const cd = saved.contractCds?.[cid];
+    if (Number.isSafeInteger(cd) && cd >= 0) run.contractCds[cid] = cd;
+  }
+  if (Number.isSafeInteger(saved.contractWins) && saved.contractWins >= 0) {
+    run.contractWins = saved.contractWins;
+  }
+  if (Number.isSafeInteger(saved.contractDmgBonus) && saved.contractDmgBonus >= 0) {
+    run.contractDmgBonus = saved.contractDmgBonus;
+  }
   for (const id of blessingIds) {
     const n = saved.ranks?.[id];
     if (Number.isSafeInteger(n) && n >= 0) run.ranks[id] = n;
@@ -59,8 +127,20 @@ export function readRun(saved?: Run): Run {
 }
 
 export function offerBlessings(S: GameState) {
-  const pool = [...blessingIds];
-  S.run.offers = Array.from({ length: 3 }, () => pool.splice(Math.floor(S.rnd() * pool.length), 1)[0]);
+  // Guarantee at least 1 rule-bending relic in every 3-choice draft for meaningful build diversity
+  const relicPool = [...relicBlessingIds];
+  const guaranteedRelic = relicPool.splice(Math.floor(S.rnd() * relicPool.length), 1)[0];
+  const restPool = blessingIds.filter(id => id !== guaranteedRelic);
+  const picks: Blessing[] = [guaranteedRelic];
+  for (let i = 0; i < 2; i++) {
+    picks.push(restPool.splice(Math.floor(S.rnd() * restPool.length), 1)[0]);
+  }
+  // Shuffle display order deterministically
+  for (let i = picks.length - 1; i > 0; i--) {
+    const j = Math.floor(S.rnd() * (i + 1));
+    [picks[i], picks[j]] = [picks[j], picks[i]];
+  }
+  S.run.offers = picks;
 }
 
 export function chooseBlessing(S: GameState, id: Blessing) {
@@ -122,6 +202,8 @@ export function bossSkill(wave: number) {
   return Math.floor(wave / 5) % 2 ? '召唤' : '分裂';
 }
 
+export type ReactionKind = 'shatter' | 'conduct' | 'pierce' | 'collapse';
+
 // Short rolling samples keyed by tower ID retain contributions from fused or sold towers.
 export function freshReport() {
   return {
@@ -133,6 +215,9 @@ export function freshReport() {
     extraGold: 0,
     healed: 0,
     assists: 0,
+    reactions: 0,
+    reactionDmg: 0,
+    reactionCounts: { shatter: 0, conduct: 0, pierce: 0, collapse: 0 },
     support: new Map<number, number>(),
     rows: new Map<
       number,

@@ -1,6 +1,7 @@
 import { citadel } from './temple';
 import * as THREE from 'three';
 import { WAY, gridToWorldX, gridToWorldZ } from '../data/constants';
+import { mapWaypoints, type MapId } from '../sim/maps';
 import { createPortalGlyphTexture, type MaterialPool } from './materials';
 
 interface WaterfallMist {
@@ -40,7 +41,9 @@ export class FloatingIsland {
 
 
   private brazierFlames: THREE.Mesh[] = [];
+  private portalGroups: THREE.Group[] = [];
   private portalRings: THREE.Mesh[] = [];
+  private currentMapId: MapId = 'citadel';
   private waterfallMats: THREE.ShaderMaterial[] = [];
   private mistPuffs: WaterfallMist[] = [];
   private cloudMats: THREE.ShaderMaterial[] = [];
@@ -263,11 +266,17 @@ export class FloatingIsland {
 
   private buildWaypointPortals(): void {
     const discGeo = this.trackGeo(new THREE.PlaneGeometry(1.48, 1.48));
+    const haloGeo = this.trackGeo(new THREE.RingGeometry(0.62, 0.92, 28));
     const ringGeo = this.trackGeo(new THREE.TorusGeometry(0.63, 0.035, 8, 28));
 
     for (const w of WAY) {
       const wx = gridToWorldX(w.x + 0.5);
       const wz = gridToWorldZ(w.y + 0.5);
+
+      const node = new THREE.Group();
+      node.position.set(wx, 0, wz);
+      this.group.add(node);
+      this.portalGroups.push(node);
 
       const tex = createPortalGlyphTexture(w.glyph, w.col);
       this.localTextures.push(tex);
@@ -280,8 +289,21 @@ export class FloatingIsland {
 
       const disc = new THREE.Mesh(discGeo, mat);
       disc.rotation.x = -Math.PI / 2;
-      disc.position.set(wx, 0.045, wz);
-      this.group.add(disc);
+      disc.position.set(0, 0.045, 0);
+      node.add(disc);
+
+      const haloMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color(w.col),
+        transparent: true,
+        opacity: 0.34,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      this.localMaterials.push(haloMat);
+      const halo = new THREE.Mesh(haloGeo, haloMat);
+      halo.rotation.x = -Math.PI / 2;
+      halo.position.set(0, 0.035, 0);
+      node.add(halo);
 
       const ringMat = new THREE.MeshStandardMaterial({
         color: new THREE.Color(w.col),
@@ -294,9 +316,22 @@ export class FloatingIsland {
 
       const ring = new THREE.Mesh(ringGeo, ringMat);
       ring.rotation.x = Math.PI / 2;
-      ring.position.set(wx, 0.14, wz);
-      this.group.add(ring);
+      ring.position.set(0, 0.14, 0);
+      node.add(ring);
       this.portalRings.push(ring);
+    }
+  }
+
+  syncMap(mapId: MapId): void {
+    if (mapId === this.currentMapId) return;
+    this.currentMapId = mapId;
+    const way = mapWaypoints(mapId);
+    for (let i = 0; i < this.portalGroups.length && i < way.length; i++) {
+      this.portalGroups[i].position.set(
+        gridToWorldX(way[i].x + 0.5),
+        0,
+        gridToWorldZ(way[i].y + 0.5),
+      );
     }
   }
 
@@ -508,7 +543,9 @@ export class FloatingIsland {
     dt: number,
     minerEffLv: number,
     waveTheme: SkyThemeId,
+    mapId: MapId = 'citadel',
   ): void {
+    this.syncMap(mapId);
     // 1. Evolve ore vein material tier visually as miner efficiency rises
     const oreTier = minerEffLv >= 30 ? 2 : minerEffLv >= 10 ? 1 : 0;
     if (oreTier !== this.currentOreTier) {

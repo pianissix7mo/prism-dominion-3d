@@ -1,7 +1,15 @@
 import { collect, crownPower, formation, grant, nearby, stack, starPower, type Gifts } from './formation';
+import { GUARDIANS, type GuardianId } from './guardians';
 import type { Trait } from './invasion';
 import { freshRun, freshReport, ruleFor, haste, overflow, type Run, type Report, type Path } from './progression';
-import { CELLS, ECO, QUAL, WAY_SET, AIR_SEG, gxOf, gyOf } from '../data/constants';
+import {
+  HIGHLAND_DMG_MULT,
+  HIGHLAND_RANGE_ADD,
+  emptyTerrain,
+  type TerrainMap,
+} from './terrain';
+import { mapAirSeg, mapWaySet, mapWaypoints, type AirSegData, type MapId } from './maps';
+import { CELLS, ECO, QUAL, gxOf, gyOf, type Waypoint } from '../data/constants';
 import { ELEMENTS, ELEM_KEYS, type ElementId } from '../data/elements';
 import { SPECIALS, type RecipeReq } from '../data/specials';
 import { getWaveSpec } from '../data/waves';
@@ -13,6 +21,7 @@ export type TargetMode = 'first' | 'strong' | 'close';
 export interface WallCell {
   type: 'WALL';
   c: number;
+  elem?: ElementId;
 }
 
 export interface GemCell {
@@ -48,6 +57,9 @@ export interface GemCell {
   auraCritDmg: number;
   auraSources: number;
   locked?: boolean;
+  focusTargetId?: number;
+  focusStacks?: number;
+  suppressedT?: number;
 }
 
 export type BoardCell = WallCell | GemCell | null;
@@ -155,6 +167,15 @@ export interface EnemyUnit {
   burnT: number;
   burnTower: GemCell | null;
   plagueMark: PlagueMark | null;
+  shatterCd: number;
+  conductCd: number;
+  pierceCd: number;
+  collapseCd: number;
+  wallTickCd: number;
+  bossAbilityCd: number;
+  tempArmor: number;
+  tempArmorT: number;
+  hasteT: number;
 }
 
 export interface SpawnSpec {
@@ -224,6 +245,9 @@ export interface ZoneVfx {
   implosion?: number;
   slow?: number;
   shred?: number;
+  amp?: number;
+  pull?: boolean;
+  reactionEcho?: boolean;
   zapT?: number;
   zapDmg?: number;
   stunT?: number;
@@ -231,7 +255,7 @@ export interface ZoneVfx {
   mirrorDur?: number;
   mirrorRad?: number;
   mirrorBase?: number;
-  tower: GemCell;
+  tower: GemCell | null;
 }
 
 export interface CombatDrone {
@@ -322,8 +346,19 @@ export interface CameraFocusEvent {
   zoomScale: number;
 }
 
+export type TerraformMode = 'raise_highland' | 'seal_rift';
+
 export interface GameState {
   field: ReturnType<typeof formation>;
+  mapId: MapId;
+  terrain: TerrainMap;
+  swapCharges: number;
+  swapBuys: number;
+  swapMode: number;
+  terraformCharges: number;
+  terraformBuys: number;
+  terraformHighlandsUsed: number;
+  terraformMode: TerraformMode | null;
   soulCd: number;
   decreeCd: number;
   decreeT: number;
@@ -359,7 +394,7 @@ export interface GameState {
   forgePickElem: ElementId;
   forgeMode: { elem: ElementId; q: number; cost: number } | null;
   tech: { dmg: number; spd: number; crit: number; healBuys: number };
-  spellCd: { overdrive: number; orbital: number };
+  spellCd: { overdrive: number; orbital: number; singularity: number };
   overdriveT: number;
   activeTab: 'recipes' | 'economy' | 'intel';
   recFilter: string;
@@ -402,6 +437,7 @@ export interface GameState {
   endSnapshot: {
     win: boolean;
     diffName: string;
+    guardianName?: string;
     wave: number;
     maxSteps: number;
     totalDmg: number;
@@ -432,6 +468,15 @@ export function createInitialState(seed = 1): GameState {
   return {
     run: freshRun(),
     report: freshReport(),
+    mapId: 'citadel',
+    terrain: emptyTerrain(),
+    swapCharges: 1,
+    swapBuys: 0,
+    swapMode: -1,
+    terraformCharges: 0,
+    terraformBuys: 0,
+    terraformHighlandsUsed: 0,
+    terraformMode: null,
     rnd: mulberry(seed),
     cells: new Array<BoardCell>(CELLS).fill(null),
     boardVersion: 1,
@@ -466,7 +511,7 @@ export function createInitialState(seed = 1): GameState {
     forgePickElem: 'pearl',
     forgeMode: null,
     tech: { dmg: 0, spd: 0, crit: 0, healBuys: 0 },
-    spellCd: { overdrive: 0, orbital: 0 },
+    spellCd: { overdrive: 0, orbital: 0, singularity: 0 },
     overdriveT: 0,
     activeTab: 'recipes',
     recFilter: 'all',
@@ -544,17 +589,60 @@ export function syncQuarryDrones(S: GameState): void {
   if (S.quarryDrones.length > vis) S.quarryDrones.length = vis;
 }
 
+export function stateWaypoints(S: Pick<GameState, 'mapId'>): Waypoint[] {
+  return mapWaypoints(S.mapId);
+}
+
+export function stateWaySet(S: Pick<GameState, 'mapId'>): Set<number> {
+  return mapWaySet(S.mapId);
+}
+
+export function stateAirSeg(S: Pick<GameState, 'mapId'>): AirSegData {
+  return mapAirSeg(S.mapId);
+}
+
 export function reroute(S: GameState): void {
-  S.route = computeRoute(c => S.cells[c] !== null);
+  S.route = computeRoute(c => S.cells[c] !== null || S.terrain[c] === 'rift', stateWaypoints(S));
   if (S.route && S.route.steps > S.maxSteps) S.maxSteps = S.route.steps;
   S.boardVersion++;
+}
+
+export function handSlotCount(S: GameState): number {
+  return S.run.guardian === 'alchemist' ? 6 : 5;
+}
+
+export function effectiveExcavateCost(S: GameState): number {
+  if (S.run.guardian === 'architect') return 0;
+  return ECO.excavateCost + (S.run.ranks.labyrinth || 0) * 15;
+}
+
+export function effectiveRerollCost(S: GameState): number {
+  const base = ECO.rerollCost(S.waveRerolls);
+  return S.run.guardian === 'alchemist' ? Math.max(5, Math.ceil(base * 0.5)) : base;
+}
+
+export function swapBuyCost(buys: number): number {
+  return Math.round(120 * Math.pow(1.55, buys));
+}
+
+export function terraformBuyCost(buys: number): number {
+  return Math.round(140 * Math.pow(1.55, buys));
+}
+
+export const MAX_TERRAFORM_HIGHLANDS = 3;
+
+export function guardianLabel(id: GuardianId): string {
+  return GUARDIANS[id]?.name ?? GUARDIANS.none.name;
 }
 
 export function newRoundSlots(S: GameState): void {
   S.phase = 'PLACE';
   S.undoSnap = null;
   S.waveRerolls = 0;
-  S.slots = Array.from({ length: 5 }, () => ({
+  S.swapMode = -1;
+  S.terraformMode = null;
+  const count = handSlotCount(S);
+  S.slots = Array.from({ length: count }, () => ({
     elem: ELEM_KEYS[(S.rnd() * ELEM_KEYS.length) | 0],
     u: S.rnd(),
     placed: false,
@@ -785,6 +873,20 @@ export interface ComputedGemStat {
 
 export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
   const ranks = S.run.ranks;
+  const onHighland = S.terrain[g.c] === 'highland';
+  const steps = S.route ? S.route.steps : 74;
+  const architectActive = S.run.guardian === 'architect' && steps >= 180;
+  const labBonus =
+    ranks.labyrinth > 0 && steps > 100
+      ? Math.min(0.8, Math.floor((steps - 100) / 50) * 0.1 * ranks.labyrinth)
+      : 0;
+  const salvageBonus =
+    ranks.salvage > 0 && S.run.salvageSouls > 0
+      ? Math.min(0.9, Math.floor(S.run.salvageSouls / 10) * 0.03 * ranks.salvage)
+      : 0;
+  const asceticActive = ranks.ascetic > 0 && S.gold < 200;
+  const sovereignBonus = S.run.guardian === 'sovereign' && g.specId ? 1.12 : 1;
+
   const starDmg =
     starPower(g.star || 0) *
     crownPower(g) *
@@ -795,21 +897,29 @@ export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
       ? 1.4
       : 1) *
     Math.pow(1.12, ranks.power) *
-    (g.path === 'sun' ? 1.35 : 1);
+    (g.path === 'sun' ? 1.35 : 1) *
+    (onHighland ? HIGHLAND_DMG_MULT : 1) *
+    (architectActive ? 1.18 : 1) *
+    sovereignBonus *
+    (1 + (S.run.contractDmgBonus || 0) * 0.02) *
+    (1 + labBonus + salvageBonus);
   const speedBonus = haste(S, g);
-  const starSpd = (1 + 0.06 * (g.star || 0)) * speedBonus;
+  const starSpd =
+    (1 + 0.06 * (g.star || 0)) * speedBonus * (g.suppressedT && g.suppressedT > 0 ? 0.8 : 1);
   const starRng =
     (g.gifts?.compass || 0) +
     (S.field.types === 10 ? 1 : 0) +
     0.18 * (g.star || 0) +
     ranks.reach * 0.2 +
     (g.path === 'sky' ? 1.2 : 0) +
+    (onHighland ? HIGHLAND_RANGE_ADD : 0) +
+    (architectActive ? 0.4 : 0) +
     ruleFor(S).range;
   const mvpM = 1 + 0.1 * (g.mvp || 0);
   const auraDmgM = 1 + (g.auraDmg || 0);
   const auraSpdM = 1 + (S.field.types === 10 ? 0.2 : 0) + (g.auraSpd || 0);
-  const auraCritAdd = g.auraCrit || 0;
-  const auraCritDmgAdd = g.auraCritDmg || 0;
+  const auraCritAdd = (g.auraCrit || 0) + (asceticActive ? 0.25 * ranks.ascetic : 0);
+  const auraCritDmgAdd = (g.auraCritDmg || 0) + (asceticActive ? 0.65 * ranks.ascetic : 0);
   const techDmg = (1 + S.tech.dmg * 0.12) * Math.pow(1.14, S.tech.dmg);
   const techSpd = (1 + S.tech.spd * 0.08) * (S.overdriveT > 0 ? 1.45 : 1);
   const techDot = (1 + S.tech.crit * 0.15) * Math.pow(1.08, S.tech.crit);
@@ -863,6 +973,7 @@ export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
             ? '神话'
             : '传奇';
     let extraDesc = sp.desc;
+    if (onHighland) extraDesc += '（星辉高台：射程+1.5、伤害+22%）';
     if (g.pow > 1.01) extraDesc += `（高阶材料 +${Math.round((g.pow - 1) * 100)}%）`;
     if (g.greedBonus > 0) extraDesc += `（贪婪 +${Math.round(g.greedBonus)} 基础伤）`;
     if (sp.treasuryPct) extraDesc += `（金库增伤 +${Math.round((treasM - 1) * 100)}%）`;
@@ -914,7 +1025,7 @@ export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
     critC,
     critX,
     dps: Math.round(dps),
-    desc: E.desc(g.q),
+    desc: E.desc(g.q) + (onHighland ? '（星辉高台：射程+1.5、伤害+22%）' : ''),
     rgb: E.rgb,
     hex: E.hex,
     hi: E.hi,
@@ -948,11 +1059,15 @@ export function comboSteps(S: GameState, g: GemCell): number {
   return n >= 3 ? 2 : n === 2 ? 1 : 0;
 }
 
-export function satisfiesReq(g: GemCell, r: RecipeReq): boolean {
+export function recipeQualityDiscount(S: GameState): number {
+  return S.run.guardian === 'sovereign' ? 1 : 0;
+}
+
+export function satisfiesReq(g: GemCell, r: RecipeReq, qualityDiscount = 0): boolean {
   if (r.kind === 'spec') return g.specId === r.specId;
-  if (r.kind === 'anyFlawless') return !g.specId && g.q >= 3;
+  if (r.kind === 'anyFlawless') return !g.specId && g.q >= Math.max(0, 3 - qualityDiscount);
   if (r.kind === 'anyEternal') return !!g.specId && SPECIALS[g.specId].tier === 'eternal';
-  return !g.specId && g.elem === r.elem && g.q >= r.minQ;
+  return !g.specId && g.elem === r.elem && g.q >= Math.max(0, r.minQ - qualityDiscount);
 }
 
 export function matchRecipe(
@@ -961,6 +1076,7 @@ export function matchRecipe(
   preferredGem: GemCell | null = null,
 ): { ready: true; slots: GemCell[]; gems: GemCell[] } | null {
   const sp = SPECIALS[specId];
+  const discount = recipeQualityDiscount(S);
   const poolBase = keptGems(S);
   const poolAll = S.phase === 'PICK' ? poolBase.concat(candGems(S)) : poolBase;
   const prio = (r: RecipeReq) =>
@@ -970,7 +1086,7 @@ export function matchRecipe(
     const slots: (GemCell | null)[] = new Array(sp.need.length).fill(null);
     const order = sp.need.map((r, i) => ({ r, i })).sort((a, b) => prio(b.r) - prio(a.r));
     if (preferredGem && pool.includes(preferredGem)) {
-      const hit = order.find(o => satisfiesReq(preferredGem, o.r));
+      const hit = order.find(o => satisfiesReq(preferredGem, o.r, discount));
       if (hit) {
         slots[hit.i] = preferredGem;
         used.add(preferredGem.id);
@@ -979,7 +1095,7 @@ export function matchRecipe(
     for (const { r, i } of order) {
       if (slots[i]) continue;
       const cands = pool
-        .filter(g => !used.has(g.id) && satisfiesReq(g, r))
+        .filter(g => !used.has(g.id) && satisfiesReq(g, r, discount))
         .sort(
           (a, b) =>
             a.q - b.q || (a.star || 0) - (b.star || 0) || (a.mvp || 0) - (b.mvp || 0),
@@ -996,6 +1112,7 @@ export function matchRecipe(
 
 export function recipeLamps(S: GameState, specId: string): boolean[] {
   const sp = SPECIALS[specId];
+  const discount = recipeQualityDiscount(S);
   const pool = keptGems(S).concat(
     S.phase === 'PICK' || S.phase === 'PLACE' ? candGems(S) : [],
   );
@@ -1006,7 +1123,7 @@ export function recipeLamps(S: GameState, specId: string): boolean[] {
   const order = sp.need.map((r, i) => ({ r, i })).sort((a, b) => prio(b.r) - prio(a.r));
   for (const { r, i } of order) {
     const g = pool
-      .filter(x => !used.has(x.id) && satisfiesReq(x, r))
+      .filter(x => !used.has(x.id) && satisfiesReq(x, r, discount))
       .sort((a, b) => a.q - b.q)[0];
     if (g) {
       used.add(g.id);
@@ -1018,7 +1135,8 @@ export function recipeLamps(S: GameState, specId: string): boolean[] {
 
 export function previewCell(S: GameState, c: number, forForge = false): PreviewResult | null {
   if (c < 0 || c >= CELLS) return null;
-  if (WAY_SET.has(c)) return { ok: false, why: '路径起终点与检查点不可占用' };
+  if (stateWaySet(S).has(c)) return { ok: false, why: '路径起终点与检查点不可占用' };
+  if (S.terrain[c] === 'rift') return { ok: false, why: '虚空裂隙不可建造或通行', blocked: true };
   const v = S.cells[c];
   if (v && v.type === 'GEM') return { ok: false, why: '此格已有宝石', isGem: true };
   if (v && v.type === 'WALL') return { ok: true, route: S.route || undefined, overWall: true };
@@ -1028,14 +1146,15 @@ export function previewCell(S: GameState, c: number, forForge = false): PreviewR
   if (S.route?.cellSet && !S.route.cellSet.has(c)) {
     return { ok: true, route: S.route, overWall: false };
   }
-  const r = computeRoute(k => k === c || S.cells[k] !== null);
+  const r = computeRoute(k => k === c || S.cells[k] !== null || S.terrain[k] === 'rift', stateWaypoints(S));
   return r
     ? { ok: true, route: r, overWall: false }
     : { ok: false, why: '此格会彻底封死路线！禁止放置', blocked: true };
 }
 
 export function interestPreview(S: GameState): number {
-  return Math.min(ECO.interestCap(S.minerEffLv), Math.floor(S.gold * ECO.interestRate));
+  const capMult = S.run.guardian === 'prospector' ? 1.3 : 1;
+  return Math.min(Math.round(ECO.interestCap(S.minerEffLv) * capMult), Math.floor(S.gold * ECO.interestRate));
 }
 
 export function towerWaveGoldBonus(S: GameState): number {
@@ -1054,9 +1173,15 @@ export function towerWaveGoldBonus(S: GameState): number {
 }
 
 export function totalWaveClearIncome(S: GameState): number {
+  const prospectorMult = S.run.guardian === 'prospector' ? 1.35 : 1;
   return (
     ECO.baseWaveGold +
-    Math.round(S.miners * ECO.minerYield(S.minerEffLv) * (1 + S.run.ranks.quarry * 0.15)) +
+    Math.round(
+      S.miners *
+        ECO.minerYield(S.minerEffLv) *
+        (1 + S.run.ranks.quarry * 0.15) *
+        prospectorMult,
+    ) +
     interestPreview(S) +
     ECO.risks[S.risk].bonusClear +
     towerWaveGoldBonus(S)
@@ -1065,7 +1190,7 @@ export function totalWaveClearIncome(S: GameState): number {
 
 export function evaluateThreat(S: GameState): { label: string; color: string; ratio: number } {
   const w = getWaveSpec(S.wave);
-  const diffM = ECO.diff[S.diff].hpMult;
+  const diffM = ECO.diff[S.diff].hpMult * (S.run.guardian === 'prospector' ? 1.15 : 1);
   const riskM = ECO.risks[S.risk].hpMult;
   const rule = ruleFor(S);
   const aMult = (a: number) => (a >= 0 ? 20 / (20 + a) : 1 - a * 0.03);
@@ -1075,7 +1200,7 @@ export function evaluateThreat(S: GameState): { label: string; color: string; ra
       ((w.bossCount || 1) * w.boss.hp * diffM * riskM * 1.2) /
       (aMult(w.boss.armor + rule.armor) * (1 + S.run.ranks.hunter * 0.25));
   }
-  const pathLen = w.fly ? AIR_SEG.len : S.route ? S.route.steps : 74;
+  const pathLen = w.fly ? stateAirSeg(S).len : S.route ? S.route.steps : 74;
   const reqDps = ehp / Math.max(14, pathLen / (w.speed * rule.speed) + w.count * w.gap * 0.55);
   let teamDps = 0;
   const kept = keptGems(S);

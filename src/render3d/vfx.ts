@@ -1,4 +1,5 @@
 import { traits } from '../sim/invasion';
+import { mapAirSeg, type MapId } from '../sim/maps';
 import * as THREE from 'three';
 import { AIR_SEG, gridToWorldX, gridToWorldZ, gxOf, gyOf } from '../data/constants';
 import type { GameState } from '../sim/state';
@@ -29,6 +30,7 @@ export class VfxRenderer {
 
   private airTrackLine: THREE.Line;
   private airTrackMat: THREE.LineBasicMaterial;
+  private lastAirMapId: MapId = 'citadel';
 
   // Batched InstancedMesh pools (4 draw calls total instead of 188+)
   private beamMesh: THREE.InstancedMesh;
@@ -318,6 +320,16 @@ export class VfxRenderer {
     const density = Math.min(1, 240 / Math.max(1, S.route?.cells.length ?? 0));
     this.routeMat.uniforms.gain.value = (isFlyWave ? .26 : S.phase === 'COMBAT' ? .66 : .94) * Math.sqrt(density);
     this.routePulseMat.opacity = (darkTheme ? .86 : .76) * Math.sqrt(density);
+    if (S.mapId !== this.lastAirMapId) {
+      this.lastAirMapId = S.mapId;
+      const airPts = mapAirSeg(S.mapId).pts;
+      const posAttr = this.airTrackLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+      for (let i = 0; i < airPts.length && i < posAttr.count; i++) {
+        posAttr.setXYZ(i, gridToWorldX(airPts[i][0]), 1.75, gridToWorldZ(airPts[i][1]));
+      }
+      posAttr.needsUpdate = true;
+      this.airTrackLine.geometry.computeBoundingSphere();
+    }
     this.airTrackMat.opacity = isFlyWave ? 0.74 + Math.sin(time * 4) * 0.16 : 0.12;
 
     // 1. Batched Dual-Core Beams & Multi-Segment Jagged Lightning (1 Draw Call)

@@ -401,7 +401,7 @@ export class PrismEngine {
     this.downBtn = -1;
     if (this.isTitleMode) return;
     const moved = Math.hypot(e.clientX - this.downX, e.clientY - this.downY);
-    if (button === 2 && moved < 6 && this.state.forgeMode) {
+    if (button === 2 && moved < 6 && (this.state.forgeMode || this.state.swapMode >= 0 || this.state.terraformMode)) {
       this.callbacks.onCancelForge();
       return;
     }
@@ -688,7 +688,7 @@ export class PrismEngine {
 
     // 4. Update all 3D subsystems
     const isDarkTheme = waveTheme === 'boss' || waveTheme === 'void';
-    this.island.update(S.time, rawDt, S.minerEffLv, waveTheme);
+    this.island.update(S.time, rawDt, S.minerEffLv, waveTheme, S.mapId);
     this.entities.update(S, S.time);
     this.towers.syncAndAnimate(S, S.time, rawDt);
     this.vfx.update(S, S.time, waveTheme === 'fly', isDarkTheme);

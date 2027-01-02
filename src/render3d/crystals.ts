@@ -681,8 +681,8 @@ export class CrystalTowerManager {
     return this.geos.get(mapped) || this.geos.get('brilliant')!;
   }
 
-  private towerSignature(g: GemCell): string {
-    return `${g.level || 0}_${g.c}_${g.specId || g.elem}_${g.q}_${g.star}_${g.cand ? 1 : 0}`;
+  private towerSignature(g: GemCell, isHighland: boolean): string {
+    return `${g.level || 0}_${g.c}_${isHighland ? 1 : 0}_${g.specId || g.elem}_${g.q}_${g.star}_${g.cand ? 1 : 0}`;
   }
 
   private tagBatch(mesh: THREE.Mesh, key: string): THREE.Mesh {
@@ -691,11 +691,11 @@ export class CrystalTowerManager {
     return mesh;
   }
 
-  private createVisual(g: GemCell): TowerVisual {
+  private createVisual(g: GemCell, isHighland: boolean): TowerVisual {
     const root = new THREE.Group();
     const wx = gridToWorldX(gxOf(g.c) + 0.5);
     const wz = gridToWorldZ(gyOf(g.c) + 0.5);
-    root.position.set(wx, 0.02, wz);
+    root.position.set(wx, isHighland ? 0.36 : 0.02, wz);
 
     const sp = g.specId ? SPECIALS[g.specId] : null;
     const E = g.elem ? ELEMENTS[g.elem] : null;
@@ -996,7 +996,7 @@ export class CrystalTowerManager {
     root.updateMatrix();
     this.group.add(root);
     return {
-      sig: this.towerSignature(g),
+      sig: this.towerSignature(g, isHighland),
       root,
       crystalPivot,
       coreMesh,
@@ -1032,10 +1032,11 @@ export class CrystalTowerManager {
       const cell = S.cells[i];
       if (!cell || cell.type !== 'GEM') continue;
       if (needSync) this.seenIds.add(cell.id);
+      const isHighland = S.terrain[cell.c] === 'highland';
       let vis = this.visuals.get(cell.id);
-      if (!vis || (needSync && vis.sig !== this.towerSignature(cell))) {
+      if (!vis || (needSync && vis.sig !== this.towerSignature(cell, isHighland))) {
         if (vis) this.removeVisual(cell.id);
-        vis = this.createVisual(cell);
+        vis = this.createVisual(cell, isHighland);
         this.visuals.set(cell.id, vis);
       }
 

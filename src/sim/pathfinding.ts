@@ -104,11 +104,11 @@ export function astarSeg(
   return null;
 }
 
-export function computeRoute(blockedFn: (c: number) => boolean): RouteResult | null {
+export function computeRoute(blockedFn: (c: number) => boolean, waypoints = WAY): RouteResult | null {
   const legs: number[][] = [];
-  const cells: number[] = [WAY[0].c];
-  for (let i = 0; i < 3; i++) {
-    const seg = astarSeg(blockedFn, WAY[i].c, WAY[i + 1].c);
+  const cells: number[] = [waypoints[0].c];
+  for (let i = 0; i < waypoints.length - 1; i++) {
+    const seg = astarSeg(blockedFn, waypoints[i].c, waypoints[i + 1].c);
     if (!seg) return null;
     legs.push(seg);
     for (let k = 1; k < seg.length; k++) cells.push(seg[k]);

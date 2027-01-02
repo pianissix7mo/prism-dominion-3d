@@ -2,11 +2,14 @@ import * as THREE from 'three';
 import { enemyArchetypeGeo, guardian, prospector, rampart, shrine, type EnemyArchetype } from './temple';
 import { concealed, warded } from '../sim/invasion';
 import { CELLS, gridToWorldX, gridToWorldZ, gxOf, gyOf } from '../data/constants';
+import { ELEMENTS } from '../data/elements';
 import { BLUEPRINTS } from '../data/blueprints';
+import { LEYLINE_RADIUS } from '../sim/terrain';
 import type { GameState } from '../sim/state';
 import type { MaterialPool } from './materials';
 
 const MAX_WALLS = CELLS;
+const MAX_TERRAIN = 24;
 const MAX_ENEMIES = 320;
 const MAX_DRONES = 96;
 const MAX_MINERS = 40;
@@ -38,6 +41,12 @@ export class InstancedEntities {
 
   private links: THREE.InstancedMesh;
   private shrines: THREE.InstancedMesh;
+  private highlandMesh: THREE.InstancedMesh;
+  private highlandRingMesh: THREE.InstancedMesh;
+  private leylineRingMesh: THREE.InstancedMesh;
+  private leylineAuraMesh: THREE.InstancedMesh;
+  private riftPoolMesh: THREE.InstancedMesh;
+  private riftSpireMesh: THREE.InstancedMesh;
   private arms: THREE.InstancedMesh;
   private legs: THREE.InstancedMesh;
   private wings: THREE.InstancedMesh;
@@ -66,6 +75,9 @@ export class InstancedEntities {
   private dirVec = new THREE.Vector3();
   private lastWallVersion = -1;
   private lastWallBpId: string | null = '__init__';
+  private lastElemWallRank = -1;
+  private leylineCells: number[] = [];
+  private riftCells: number[] = [];
   private staticShadowMatrices: Float32Array = new Float32Array(CELLS * 16);
   private staticShadowCount = 0;
 
@@ -74,6 +86,114 @@ export class InstancedEntities {
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
     this.group.add(floor);
+
+    // Special Terrain Landmarks: Astral Highlands, Leyline Harvest Zones, Void Rifts
+    const highGeo = this.trackGeo(new THREE.CylinderGeometry(0.47, 0.54, 0.34, 8));
+    highGeo.translate(0, 0.17, 0);
+    const highMat = this.trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x3b4d78,
+        emissive: 0x264b73,
+        emissiveIntensity: 0.42,
+        roughness: 0.36,
+        metalness: 0.68,
+        flatShading: true,
+      }),
+    );
+    this.highlandMesh = new THREE.InstancedMesh(highGeo, highMat, MAX_TERRAIN);
+    this.highlandMesh.receiveShadow = true;
+    this.highlandMesh.castShadow = true;
+    this.highlandMesh.frustumCulled = false;
+    this.highlandMesh.count = 0;
+    this.group.add(this.highlandMesh);
+
+    const highRingGeo = this.trackGeo(new THREE.RingGeometry(0.36, 0.47, 8));
+    highRingGeo.rotateX(-Math.PI / 2);
+    const highRingMat = this.trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0x8ef2ff,
+        transparent: true,
+        opacity: 0.72,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    this.highlandRingMesh = new THREE.InstancedMesh(highRingGeo, highRingMat, MAX_TERRAIN);
+    this.highlandRingMesh.frustumCulled = false;
+    this.highlandRingMesh.count = 0;
+    this.group.add(this.highlandRingMesh);
+
+    const leyRingGeo = this.trackGeo(new THREE.RingGeometry(0.28, 0.45, 24));
+    leyRingGeo.rotateX(-Math.PI / 2);
+    const leyRingMat = this.trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0x52f2b8,
+        transparent: true,
+        opacity: 0.78,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    this.leylineRingMesh = new THREE.InstancedMesh(leyRingGeo, leyRingMat, MAX_TERRAIN);
+    this.leylineRingMesh.frustumCulled = false;
+    this.leylineRingMesh.count = 0;
+    this.group.add(this.leylineRingMesh);
+
+    const leyAuraGeo = this.trackGeo(new THREE.RingGeometry(LEYLINE_RADIUS - 0.08, LEYLINE_RADIUS, 48));
+    leyAuraGeo.rotateX(-Math.PI / 2);
+    const leyAuraMat = this.trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0x62f2c8,
+        transparent: true,
+        opacity: 0.22,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    this.leylineAuraMesh = new THREE.InstancedMesh(leyAuraGeo, leyAuraMat, MAX_TERRAIN);
+    this.leylineAuraMesh.frustumCulled = false;
+    this.leylineAuraMesh.count = 0;
+    this.group.add(this.leylineAuraMesh);
+
+    const riftPoolGeo = this.trackGeo(new THREE.CircleGeometry(0.47, 10));
+    riftPoolGeo.rotateX(-Math.PI / 2);
+    const riftPoolMat = this.trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0x260b3d,
+        transparent: true,
+        opacity: 0.92,
+        depthWrite: false,
+      }),
+    );
+    this.riftPoolMesh = new THREE.InstancedMesh(riftPoolGeo, riftPoolMat, MAX_TERRAIN);
+    this.riftPoolMesh.frustumCulled = false;
+    this.riftPoolMesh.count = 0;
+    this.group.add(this.riftPoolMesh);
+
+    const riftSpireGeo = this.trackGeo(new THREE.OctahedronGeometry(0.32, 0));
+    riftSpireGeo.scale(0.85, 2.25, 0.85);
+    const riftSpireMat = this.trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x3b155e,
+        emissive: 0x9b4dff,
+        emissiveIntensity: 1.15,
+        roughness: 0.24,
+        metalness: 0.6,
+        flatShading: true,
+        toneMapped: false,
+      }),
+    );
+    this.riftSpireMesh = new THREE.InstancedMesh(riftSpireGeo, riftSpireMat, MAX_TERRAIN);
+    this.riftSpireMesh.castShadow = true;
+    this.riftSpireMesh.frustumCulled = false;
+    this.riftSpireMesh.count = 0;
+    this.group.add(this.riftSpireMesh);
 
     const batchWall = (geometry: THREE.BufferGeometry, capacity: number) => {
       const mesh = new THREE.InstancedMesh(this.trackGeo(geometry), mats.basaltWall, capacity);
@@ -290,9 +410,78 @@ export class InstancedEntities {
 
   private syncWalls(S: GameState): void {
     const bp = S.activeBpId ? BLUEPRINTS[S.activeBpId] : null;
+    const elemWallOn = (S.run.ranks.elem_wall || 0) > 0;
     this.shrines.count = this.links.count = 0;
+    this.highlandMesh.count = this.highlandRingMesh.count = 0;
+    this.leylineRingMesh.count = this.leylineAuraMesh.count = 0;
+    this.riftPoolMesh.count = this.riftSpireMesh.count = 0;
+    this.leylineCells.length = 0;
+    this.riftCells.length = 0;
     this.staticShadowCount = 0;
     let count = 0;
+
+    for (let i = 0; i < CELLS; i++) {
+      const tk = S.terrain[i];
+      if (!tk) continue;
+      const wx = gridToWorldX(gxOf(i) + 0.5);
+      const wz = gridToWorldZ(gyOf(i) + 0.5);
+      if (tk === 'highland' && this.highlandMesh.count < MAX_TERRAIN) {
+        this.dummy.position.set(wx, 0, wz);
+        this.dummy.rotation.set(0, Math.PI / 8, 0);
+        this.dummy.scale.set(1, 1, 1);
+        this.dummy.updateMatrix();
+        this.highlandMesh.setMatrixAt(this.highlandMesh.count++, this.dummy.matrix);
+
+        this.dummy.position.set(wx, 0.35, wz);
+        this.dummy.rotation.set(0, Math.PI / 8, 0);
+        this.dummy.scale.set(1, 1, 1);
+        this.dummy.updateMatrix();
+        this.highlandRingMesh.setMatrixAt(this.highlandRingMesh.count++, this.dummy.matrix);
+      } else if (tk === 'leyline' && this.leylineCells.length < MAX_TERRAIN) {
+        this.leylineCells.push(i);
+        this.dummy.position.set(wx, 0.042, wz);
+        this.dummy.rotation.set(0, 0, 0);
+        this.dummy.scale.set(1, 1, 1);
+        this.dummy.updateMatrix();
+        this.leylineRingMesh.setMatrixAt(this.leylineRingMesh.count++, this.dummy.matrix);
+
+        this.dummy.position.set(wx, 0.032, wz);
+        this.dummy.updateMatrix();
+        this.leylineAuraMesh.setMatrixAt(this.leylineAuraMesh.count++, this.dummy.matrix);
+      } else if (tk === 'rift' && this.riftCells.length < MAX_TERRAIN) {
+        this.riftCells.push(i);
+        this.dummy.position.set(wx, 0.036, wz);
+        this.dummy.rotation.set(0, (i % 7) * 0.4, 0);
+        this.dummy.scale.set(1, 1, 1);
+        this.dummy.updateMatrix();
+        this.riftPoolMesh.setMatrixAt(this.riftPoolMesh.count++, this.dummy.matrix);
+
+        this.dummy.position.set(wx, 0.42, wz);
+        this.dummy.rotation.set(0.18, i * 0.7, -0.12);
+        this.dummy.scale.set(1, 1, 1);
+        this.dummy.updateMatrix();
+        this.riftSpireMesh.setMatrixAt(this.riftSpireMesh.count++, this.dummy.matrix);
+      }
+    }
+    this.highlandMesh.visible = this.highlandMesh.count > 0;
+    this.highlandRingMesh.visible = this.highlandRingMesh.count > 0;
+    this.leylineRingMesh.visible = this.leylineRingMesh.count > 0;
+    this.leylineAuraMesh.visible = this.leylineAuraMesh.count > 0;
+    this.riftPoolMesh.visible = this.riftPoolMesh.count > 0;
+    this.riftSpireMesh.visible = this.riftSpireMesh.count > 0;
+    if (this.highlandMesh.count) {
+      this.highlandMesh.instanceMatrix.needsUpdate = true;
+      this.highlandRingMesh.instanceMatrix.needsUpdate = true;
+    }
+    if (this.leylineRingMesh.count) {
+      this.leylineRingMesh.instanceMatrix.needsUpdate = true;
+      this.leylineAuraMesh.instanceMatrix.needsUpdate = true;
+    }
+    if (this.riftPoolMesh.count) {
+      this.riftPoolMesh.instanceMatrix.needsUpdate = true;
+      this.riftSpireMesh.instanceMatrix.needsUpdate = true;
+    }
+
     for (let i = 0; i < CELLS && count < MAX_WALLS; i++) {
       const cell = S.cells[i];
       if (!cell) continue;
@@ -300,9 +489,10 @@ export class InstancedEntities {
       const gy = gyOf(i);
       const wx = gridToWorldX(gx + 0.5);
       const wz = gridToWorldZ(gy + 0.5);
+      const baseY = S.terrain[i] === 'highland' ? 0.34 : 0;
 
       // Record static AO contact shadow under every gem plinth and wall
-      this.dummy.position.set(wx, 0.022, wz);
+      this.dummy.position.set(wx, baseY + 0.022, wz);
       this.dummy.rotation.set(0, 0, 0);
       this.dummy.scale.setScalar(cell.type === 'GEM' ? (cell.specId ? 1.18 : 1.02) : 1.06);
       this.dummy.updateMatrix();
@@ -311,7 +501,7 @@ export class InstancedEntities {
 
       if (cell.type === 'GEM') {
         const height = cell.specId ? 1.18 : 0.6 + cell.q * 0.11;
-        this.dummy.position.set(wx, 0, wz);
+        this.dummy.position.set(wx, baseY, wz);
         this.dummy.rotation.set(0, 0, 0);
         this.dummy.scale.set(0.96, height, 0.96);
         this.dummy.updateMatrix();
@@ -321,6 +511,7 @@ export class InstancedEntities {
 
       for (const offset of [1, 23]) {
         if ((offset === 1 && gx === 22) || S.cells[i + offset]?.type !== 'WALL') continue;
+        if (S.terrain[i] === 'highland' || S.terrain[i + offset] === 'highland') continue;
         this.dummy.position.set(wx + (offset === 1 ? 0.5 : 0), 0, wz + (offset === 1 ? 0 : 0.5));
         this.dummy.rotation.set(0, offset === 1 ? Math.PI / 2 : 0, 0);
         this.dummy.scale.setScalar(1);
@@ -328,13 +519,19 @@ export class InstancedEntities {
         this.links.setMatrixAt(this.links.count++, this.dummy.matrix);
       }
       const hScale = 0.94 + ((gx * 13 + gy * 29) % 5) * 0.04;
-      this.dummy.position.set(wx, 0, wz);
+      this.dummy.position.set(wx, baseY, wz);
       this.dummy.rotation.set(0, 0, 0);
       this.dummy.scale.set(1, hScale, 1);
       this.dummy.updateMatrix();
       this.wallMesh.setMatrixAt(count, this.dummy.matrix);
       const isTowerSlot = !!(bp && bp.towerSet.has(i));
-      this.wallMesh.setColorAt(count, isTowerSlot ? COL_WALL_STAR : COL_WALL_NORMAL);
+      if (elemWallOn && cell.elem) {
+        this.tmpColor.copy(isTowerSlot ? COL_WALL_STAR : COL_WALL_NORMAL);
+        this.tmpColor.lerp(new THREE.Color(ELEMENTS[cell.elem].hi), 0.52);
+        this.wallMesh.setColorAt(count, this.tmpColor);
+      } else {
+        this.wallMesh.setColorAt(count, isTowerSlot ? COL_WALL_STAR : COL_WALL_NORMAL);
+      }
       count++;
     }
     this.shrines.visible = this.shrines.count > 0;
@@ -350,11 +547,47 @@ export class InstancedEntities {
   }
 
   update(S: GameState, time: number): void {
-    // 1. Sync walls only when board or blueprint changes
-    if (S.boardVersion !== this.lastWallVersion || S.activeBpId !== this.lastWallBpId) {
+    // 1. Sync walls & terrain only when board, blueprint, or elem_wall rank changes
+    const elemRank = S.run.ranks.elem_wall || 0;
+    if (
+      S.boardVersion !== this.lastWallVersion ||
+      S.activeBpId !== this.lastWallBpId ||
+      elemRank !== this.lastElemWallRank
+    ) {
       this.syncWalls(S);
       this.lastWallVersion = S.boardVersion;
       this.lastWallBpId = S.activeBpId;
+      this.lastElemWallRank = elemRank;
+    }
+
+    // Subtle animated pulse on Leyline rings & Void Rift spires (zero allocations)
+    if (this.leylineCells.length > 0) {
+      for (let i = 0; i < this.leylineCells.length; i++) {
+        const c = this.leylineCells[i];
+        const wx = gridToWorldX(gxOf(c) + 0.5);
+        const wz = gridToWorldZ(gyOf(c) + 0.5);
+        const pulse = 0.94 + Math.sin(time * 2.8 + i * 1.7) * 0.08;
+        this.dummy.position.set(wx, 0.044, wz);
+        this.dummy.rotation.set(0, time * 0.55 + i, 0);
+        this.dummy.scale.set(pulse, 1, pulse);
+        this.dummy.updateMatrix();
+        this.leylineRingMesh.setMatrixAt(i, this.dummy.matrix);
+      }
+      this.leylineRingMesh.instanceMatrix.needsUpdate = true;
+    }
+    if (this.riftCells.length > 0) {
+      for (let i = 0; i < this.riftCells.length; i++) {
+        const c = this.riftCells[i];
+        const wx = gridToWorldX(gxOf(c) + 0.5);
+        const wz = gridToWorldZ(gyOf(c) + 0.5);
+        const bob = Math.sin(time * 2.1 + i * 2.1) * 0.08;
+        this.dummy.position.set(wx, 0.48 + bob, wz);
+        this.dummy.rotation.set(0.18, time * 0.7 + i * 1.3, -0.12);
+        this.dummy.scale.set(1, 1, 1);
+        this.dummy.updateMatrix();
+        this.riftSpireMesh.setMatrixAt(i, this.dummy.matrix);
+      }
+      this.riftSpireMesh.instanceMatrix.needsUpdate = true;
     }
 
     // Copy static wall/tower shadows into contact shadow buffer

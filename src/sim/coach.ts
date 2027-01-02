@@ -1,8 +1,9 @@
-import { N, QUAL, WAY_SET, at, coordLabel, gxOf, gyOf } from '../data/constants';
+import { N, QUAL, at, coordLabel, gxOf, gyOf } from '../data/constants';
 import { ELEMENTS } from '../data/elements';
 import { ALL_SPEC_IDS, SPECIALS } from '../data/specials';
 import { BLUEPRINTS } from '../data/blueprints';
 import { getWaveSpec } from '../data/waves';
+import { MAPS } from './maps';
 import {
   candGems,
   cellCoverage,
@@ -12,6 +13,7 @@ import {
   gemStat,
   matchRecipe,
   previewCell,
+  stateWaySet,
   type CoachAdvice,
   type GameState,
 } from './state';
@@ -27,7 +29,8 @@ export function computeCoachAdvice(S: GameState): void {
     text: '',
   };
 
-  const bp = S.activeBpId ? BLUEPRINTS[S.activeBpId] : null;
+  const waySet = stateWaySet(S);
+  const bp = S.activeBpId && MAPS[S.mapId]?.classicBlueprints ? BLUEPRINTS[S.activeBpId] : null;
   if (bp) {
     for (const c of bp.order) {
       if (S.cells[c] === null && previewCell(S, c)?.ok) {
@@ -35,6 +38,21 @@ export function computeCoachAdvice(S: GameState): void {
         if (adv.nextBpCells.length >= 5) break;
       }
     }
+  }
+
+  if (S.terraformMode) {
+    adv.text =
+      S.terraformMode === 'raise_highland'
+        ? '地形改造·升起高台：点击任意普通地块（可直接在晶塔下方升起！）赋予 +1.5 射程与 +22% 伤害。'
+        : '地形改造·净化裂隙：点击紫色虚空裂隙，将其转化为 +45% 击杀灵金的晶脉聚能区。';
+    S.advice = adv;
+    return;
+  }
+
+  if (S.swapMode >= 0) {
+    adv.text = `相位换位中：点击另一座塔或石墙互换位置（不改路径），再点原格或按 Esc 取消。`;
+    S.advice = adv;
+    return;
   }
 
   if (S.forgeMode) {
@@ -62,7 +80,7 @@ export function computeCoachAdvice(S: GameState): void {
       let bestC = -1;
       let bestD = -1;
       for (const c of S.route.cells) {
-        if (seen.has(c) || WAY_SET.has(c) || S.cells[c] !== null) continue;
+        if (seen.has(c) || waySet.has(c) || S.cells[c] !== null) continue;
         seen.add(c);
         const pv = previewCell(S, c);
         if (pv?.ok && pv.route) {
@@ -90,21 +108,23 @@ export function computeCoachAdvice(S: GameState): void {
       for (let x = 4; x <= N - 5; x++) {
         const c = at(x, y);
         const cell = S.cells[c];
-        if (!WAY_SET.has(c) && (!cell || cell.type === 'WALL')) {
-          if (!bp || bp.cellSet.has(c)) cands.add(c);
+        if (!waySet.has(c) && S.terrain[c] !== 'rift' && (!cell || cell.type === 'WALL')) {
+          if (!bp || bp.cellSet.has(c) || S.terrain[c] === 'highland') cands.add(c);
         }
       }
     }
     for (const c of cands) {
-      if (WAY_SET.has(c) || S.cells[c]?.type === 'GEM') continue;
+      if (waySet.has(c) || S.terrain[c] === 'rift' || S.cells[c]?.type === 'GEM') continue;
       const pv = previewCell(S, c);
       if (!pv?.ok || !pv.route) continue;
-      const covCur = cellCoverage(c, range, pv.route);
-      const covFin = cellCoverage(c, range, evalRoute);
+      const effRange = range + (S.terrain[c] === 'highland' ? 1.5 : 0);
+      const covCur = cellCoverage(c, effRange, pv.route);
+      const covFin = cellCoverage(c, effRange, evalRoute);
       const flyDist = Math.abs(gxOf(c) + gyOf(c) - (N - 1));
       const score =
         covCur * 0.7 +
         covFin * 0.6 +
+        (S.terrain[c] === 'highland' ? 16 : 0) +
         (bp?.towerSet.has(c) ? 18 : bp?.cellSet.has(c) ? 5 : 0) +
         (h.elem === 'emerald' || h.elem === 'diamond' || h.elem === 'pearl'
           ? Math.max(0, 7 - flyDist) * 1.4
