@@ -470,7 +470,7 @@ export default function App() {
               <div className="text-[13px] font-extrabold tracking-wide text-[#fff0be]">
                 棱镜霸权 3D
               </div>
-              <div className="text-[10px] text-[#9aa7c4]">星辉圣城</div>
+              <div className="topbar-sub text-[10px] text-[#9aa7c4]">星辉圣城</div>
             </div>
           </div>
 
@@ -960,27 +960,58 @@ export default function App() {
           {/* === BOTTOM 5-SLOT HAND DOCK & PHASE CONTROLS === */}
           {started && (
           <footer className="hand-dock">
-            <div className="flex items-center gap-2 overflow-x-auto custom-scroll py-0.5">
+            <div className="flex items-center gap-1.5 overflow-x-auto custom-scroll py-0.5">
               {S.slots.map((sl, idx) => {
                 const q = rollQFromU(S, sl.u);
                 const el = ELEMENTS[sl.elem];
                 const isNext = hand && !hand.isForge && hand.slot === idx;
+                const candMatch = S.phase === 'PICK' ? cands.find(cg => cg.slot === idx) : null;
+                const isSelectedCand = !!(candMatch && S.selectedCell === candMatch.c);
                 return (
-                  <div
+                  <button
                     key={idx}
-                    className={`slot-card ${isNext ? 'active' : ''} ${sl.placed ? 'placed' : ''}`}
+                    type="button"
+                    className={`slot-card ${isNext || isSelectedCand ? 'active' : ''} ${sl.placed && S.phase === 'PLACE' ? 'placed' : ''}`}
+                    style={{
+                      borderColor: isNext || isSelectedCand ? QUAL[q].text : q >= 2 ? QUAL[q].rim + '88' : undefined,
+                    }}
+                    onClick={() => {
+                      if (candMatch) {
+                        S.selectedCell = candMatch.c;
+                        sync();
+                      }
+                    }}
                   >
-                    <GemSvgIcon elem={sl.elem} size={26} />
-                    <div className="leading-tight">
-                      <div className="text-[11px] font-bold" style={{ color: QUAL[q].text }}>
-                        {QUAL[q].name}
-                        {el.name}
+                    <GemSvgIcon elem={sl.elem} q={q} size={26} />
+                    <div className="leading-tight text-left min-w-0">
+                      <div className="flex items-center gap-1 whitespace-nowrap">
+                        <span
+                          className="px-1 rounded text-[9px] font-extrabold shrink-0"
+                          style={{
+                            background: QUAL[q].rim + '33',
+                            color: QUAL[q].text,
+                            border: `1px solid ${QUAL[q].rim}88`,
+                          }}
+                        >
+                          {QUAL[q].name[0]}
+                        </span>
+                        <span className="text-[11px] font-bold truncate" style={{ color: QUAL[q].text }}>
+                          {el.name}
+                        </span>
                       </div>
-                      <div className="text-[10px] text-[#8d9cb8]">
-                        {sl.placed ? '已落子' : isNext ? '当前手牌' : `第 ${idx + 1} 颗`}
+                      <div className="text-[9.5px] text-[#95a8c4] whitespace-nowrap mt-0.5">
+                        {isSelectedCand
+                          ? '已选中保留'
+                          : candMatch
+                            ? `${coordLabel(candMatch.c)} · 点选`
+                            : sl.placed
+                              ? '已落子'
+                              : isNext
+                                ? '当前手牌'
+                                : `第 ${idx + 1} 颗 · ${el.role}`}
                       </div>
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -1037,7 +1068,7 @@ export default function App() {
                           sync();
                         }}
                       >
-                        ✦ 保留【{gemStat(S, selG).name}】
+                        ✦ 保留 {gemStat(S, selG).name}
                       </button>
                       {comboSteps(S, selG) > 0 && (
                         <button
@@ -1048,14 +1079,13 @@ export default function App() {
                             sync();
                           }}
                         >
-                          ✨ {comboSteps(S, selG) >= 2 ? '三连' : '双连'}直合 (+
-                          {comboSteps(S, selG)}阶)
+                          ✨ {comboSteps(S, selG) >= 2 ? '三连' : '双连'} +{comboSteps(S, selG)}阶
                         </button>
                       )}
                     </>
                   ) : (
                     <span className="text-xs text-[#ffe599] font-bold">
-                      点击 5 颗候选宝石中的 1 颗保留
+                      点选 1 颗候选宝石保留
                     </span>
                   )}
                   <button
@@ -1066,7 +1096,7 @@ export default function App() {
                       sync();
                     }}
                   >
-                    全部重摆
+                    重摆
                   </button>
                 </>
               )}
@@ -1114,7 +1144,7 @@ export default function App() {
         {started && (
         <aside className="sidebar">
           {/* Quick Economy Strip */}
-          <div className="grid grid-cols-3 gap-1.5 p-2.5 bg-[#0c1121] border-b border-[rgba(154,174,214,0.18)]">
+          <div className="grid grid-cols-3 gap-1.5 p-2.5 bg-[#0c1121] border-b border-[rgba(154,174,214,0.18)] shrink-0">
             <button
               type="button"
               className="flex flex-col items-start px-2 py-1.5 rounded-md bg-[#141c33] border border-[rgba(232,192,108,0.26)] hover:border-[#f0c96e] cursor-pointer text-left"
@@ -1170,7 +1200,7 @@ export default function App() {
 
           {/* Selected Tower / Wall Inspector */}
           {(selG || selWall) && (
-            <div className="p-2.5 max-h-[45vh] overflow-y-auto custom-scroll bg-[#121a30] border-b border-[rgba(232,192,108,0.26)]">
+            <div className="mobile-inspector shrink-0 p-2 max-h-[38vh] overflow-y-auto custom-scroll bg-[#121a30] border-b border-[rgba(232,192,108,0.28)]">
               {selG ? (
                 (() => {
                   const st = gemStat(S, selG);
@@ -1182,10 +1212,10 @@ export default function App() {
                         .map(r => r.id)
                     : [];
                   return (
-                    <div className="flex flex-col gap-2">
+                    <div className="flex flex-col gap-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
-                          <GemSvgIcon elem={selG.elem} specId={selG.specId} size={28} />
+                          <GemSvgIcon elem={selG.elem} specId={selG.specId} q={selG.specId ? undefined : selG.q} size={28} />
                           <div className="min-w-0">
                             <div className="text-[13px] font-extrabold text-[#fff4cf] truncate flex items-center gap-1">
                               <span className="truncate">{st.name}</span>
@@ -1211,13 +1241,27 @@ export default function App() {
                             </div>
                           </div>
                         </div>
-                        <div className="text-right shrink-0">
-                          <div className="text-[12px] font-extrabold text-[#79f2c8] tabular">
-                            {fmtNum(st.dps)} 理论 DPS
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="text-right">
+                            <div className="text-[12px] font-extrabold text-[#79f2c8] tabular">
+                              {fmtNum(st.dps)} DPS
+                            </div>
+                            <div className="text-[10px] text-[#9aa7c4] tabular">
+                              覆盖 {gemCoverage(S, selG)} 步
+                            </div>
                           </div>
-                          <div className="text-[10px] text-[#9aa7c4] tabular">
-                            覆盖 {gemCoverage(S, selG)} 步
-                          </div>
+                          <button
+                            type="button"
+                            className="w-5 h-5 flex items-center justify-center rounded bg-[#0d1524] border border-[rgba(154,174,214,0.25)] text-[#9aa7c4] hover:text-white cursor-pointer text-xs leading-none"
+                            title="关闭详情 (Esc)"
+                            onClick={() => {
+                              S.selectedCell = -1;
+                              S.confirmDemolishId = null;
+                              sync();
+                            }}
+                          >
+                            ×
+                          </button>
                         </div>
                       </div>
 
@@ -1915,7 +1959,7 @@ export default function App() {
           <div className="flex flex-col items-center text-center gap-2 mt-2">
             <PrismCrestLogo size={78} />
             <h1 className="title-heading">棱镜霸权 3D</h1>
-            <div className="text-sm font-bold tracking-[0.28em] text-[#b8f0ff] uppercase">
+            <div className="px-4 py-1 rounded-full bg-[#070f1a]/75 border border-[#e6be70]/35 text-xs sm:text-sm font-bold tracking-[0.26em] text-[#ccf4ff] uppercase shadow-lg">
               星辉圣城 · 无尽围攻
             </div>
           </div>
@@ -1951,7 +1995,7 @@ export default function App() {
                 开启圣坛防线
               </button>
             )}
-            <div className="text-xs text-[#c7d4ef] tracking-wider">
+            <div className="px-3.5 py-1 rounded-full bg-[#070e19]/75 border border-[#567486]/40 text-xs text-[#dce9ff] tracking-wider shadow">
               23×23 浮空迷宫 · 8 套斜阵蓝图 · 60 座四阶神塔 · 百波无尽自动存档
             </div>
           </div>

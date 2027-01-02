@@ -1031,6 +1031,7 @@ export function startWave(S: GameState): boolean {
   const w = getWaveSpec(S.wave);
   const diffM = ECO.diff[S.diff].hpMult;
   const riskM = ECO.risks[S.risk].hpMult;
+  const riskSpdM = S.risk === 2 ? 1.15 : S.risk === 1 ? 1.05 : 1.0;
   const goldM = ECO.risks[S.risk].goldMult * rule.gold * (1 + S.run.ranks.harvest * 0.15);
 
   const trait = invasion(S);
@@ -1044,7 +1045,7 @@ export function startWave(S: GameState): boolean {
       name: w.name,
       hp: Math.round(w.hp * diffM * riskM * (elite ? 1.45 : 1)),
       armor: w.armor + rule.armor,
-      speed: w.speed * rule.speed,
+      speed: w.speed * rule.speed * riskSpdM,
       bounty: Math.max(1, Math.round(w.bounty * goldM)),
       leak: elite ? 2 : 1,
       fly: !!w.fly,
@@ -1062,7 +1063,7 @@ export function startWave(S: GameState): boolean {
         hp: Math.round(w.boss.hp * diffM * riskM),
         armor: w.boss.armor + rule.armor,
         // Long late-game mazes should delay a siege, not trivialise it.
-        speed: w.boss.speed * rule.speed + (S.endless ? Math.min(10, (S.route?.steps ?? 74) / 65) : 0),
+        speed: w.boss.speed * rule.speed * riskSpdM + (S.endless ? Math.min(10, (S.route?.steps ?? 74) / 65) : 0),
         bounty: Math.max(10, Math.round(w.boss.bounty * goldM)),
         leak: w.boss.leak,
         fly: false,

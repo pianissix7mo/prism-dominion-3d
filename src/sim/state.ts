@@ -587,6 +587,10 @@ export function currentHand(S: GameState): {
     : { slot: i, elem: S.slots[i].elem, q: rollQFromU(S, S.slots[i].u), isForge: false };
 }
 
+let cachedKeptCells: BoardCell[] | null = null;
+let cachedKeptVer = -1;
+let cachedKeptList: GemCell[] = [];
+
 export function allGems(S: GameState): GemCell[] {
   const out: GemCell[] = [];
   for (let i = 0; i < CELLS; i++) {
@@ -597,7 +601,27 @@ export function allGems(S: GameState): GemCell[] {
 }
 
 export function keptGems(S: GameState): GemCell[] {
-  return allGems(S).filter(g => !g.cand);
+  const out: GemCell[] = [];
+  for (let i = 0; i < CELLS; i++) {
+    const v = S.cells[i];
+    if (v && v.type === 'GEM' && !v.cand) out.push(v);
+  }
+  return out;
+}
+
+export function keptGemsFast(S: GameState): readonly GemCell[] {
+  if (cachedKeptCells === S.cells && cachedKeptVer === S.boardVersion) {
+    return cachedKeptList;
+  }
+  const out: GemCell[] = [];
+  for (let i = 0; i < CELLS; i++) {
+    const v = S.cells[i];
+    if (v && v.type === 'GEM' && !v.cand) out.push(v);
+  }
+  cachedKeptCells = S.cells;
+  cachedKeptVer = S.boardVersion;
+  cachedKeptList = out;
+  return out;
 }
 
 export function candGems(S: GameState): GemCell[] {
@@ -804,7 +828,17 @@ export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
     const critX = (sp.critX || 2.0) + auraCritDmgAdd;
     let dps = dmg * rate * (1 + critC * (critX - 1));
     if (sp.multi) dps *= sp.multi;
-    if (sp.bounces) dps *= 1 + sp.bounces * 0.72;
+    if (sp.bounces) dps *= 1 + sp.bounces * 0.58;
+    // Combine secondary combat multipliers additively so multi-trait towers don't inflate sheet DPS exponentially
+    let traitMult = 1;
+    if (sp.refract) traitMult += sp.refract * (sp.refractK || 0.65) * 0.55;
+    if (sp.chain) traitMult += sp.tier === 'immortal' ? 1.8 : Math.min(1.6, sp.chain * 0.28);
+    if (sp.pierce) traitMult += 1.1;
+    if (sp.execScale) traitMult += sp.execScale * 0.28;
+    if (sp.mirrorPct) traitMult += sp.mirrorPct * 0.9;
+    if (sp.eclipseStep) traitMult += 0.75;
+    if (sp.crushPct) traitMult += 0.35;
+    dps *= traitMult;
     if (sp.drones && sp.droneDmg && sp.droneRate) {
       dps +=
         sp.drones *
@@ -814,17 +848,10 @@ export function gemStat(S: GameState, g: GemCell): ComputedGemStat {
         (sp.droneRate * starSpd * techSpd * auraSpdM) *
         (1 + critC * (critX - 1) * 0.5);
     }
-    if (sp.refract) dps *= 1 + sp.refract * (sp.refractK || 0.65) * 0.6;
-    if (sp.chain) dps *= sp.tier === 'immortal' ? 5.2 : 2.6;
-    if (sp.pierce) dps *= 2.4;
-    if ((sp.stormCloud || sp.doomCloud) && sp.cloudZapDmg) dps += sp.cloudZapDmg * m * 4.2;
+    if ((sp.stormCloud || sp.doomCloud) && sp.cloudZapDmg) dps += sp.cloudZapDmg * m * 3.8;
     if (sp.blackHole && sp.bhDps) dps += sp.bhDps * m * techDot * 1.4;
-    if (sp.poisonDps) dps += sp.poisonDps * m * techDot * 1.5;
-    if (sp.burnDps) dps += sp.burnDps * m * techDot * 1.2;
-    if (sp.execScale) dps *= 1 + sp.execScale * 0.45;
-    if (sp.mirrorPct) dps *= 1 + sp.mirrorPct * 1.7;
-    if (sp.eclipseStep) dps *= 2.0;
-    if (sp.crushPct) dps *= 1.5;
+    if (sp.poisonDps) dps += sp.poisonDps * m * techDot * 1.4;
+    if (sp.burnDps) dps += sp.burnDps * m * techDot * 1.1;
     const tierName =
       sp.tier === 'immortal'
         ? '不朽'
@@ -996,6 +1023,9 @@ export function previewCell(S: GameState, c: number, forForge = false): PreviewR
   if (forForge && S.phase === 'COMBAT') {
     return { ok: false, why: '战斗中定向铸晶仅可覆写在现有石墙上' };
   }
+  if (S.route?.cellSet && !S.route.cellSet.has(c)) {
+    return { ok: true, route: S.route, overWall: false };
+  }
   const r = computeRoute(k => k === c || S.cells[k] !== null);
   return r
     ? { ok: true, route: r, overWall: false }
@@ -1008,13 +1038,16 @@ export function interestPreview(S: GameState): number {
 
 export function towerWaveGoldBonus(S: GameState): number {
   let g = 0;
+  const idolShares: number[] = [];
+  const w = getWaveSpec(S.wave);
+  const baseWaveBounty = w.bounty * w.count + (w.boss?.bounty || 0) * (w.bossCount || 1);
   for (const t of keptGems(S)) {
     if (t.specId === 'order_idol') {
-      const w = getWaveSpec(S.wave);
-      g += Math.round(0.3 * (w.bounty * w.count + (w.boss?.bounty || 0) * (w.bossCount || 1)));
+      idolShares.push(0.3 * baseWaveBounty);
     }
     if (t.specId && SPECIALS[t.specId].waveGold) g += SPECIALS[t.specId].waveGold!;
   }
+  if (idolShares.length) g += Math.round(stack(idolShares));
   return g;
 }
 

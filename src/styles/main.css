@@ -498,7 +498,7 @@ body,
 @media (max-width: 820px) {
   .app-shell {
     grid-template-columns: 1fr;
-    grid-template-rows: 48px minmax(0, 1fr) 44vh;
+    grid-template-rows: 48px minmax(0, 1fr);
   }
 
   .app-shell.is-title {
@@ -514,14 +514,14 @@ body,
 
   .sidebar {
     border-left: none;
-    border-top: 1px solid var(--border);
+    border-top: 1px solid var(--border-gold);
   }
 
-  .stage-footer {
+  .hand-dock {
     height: auto;
-    min-height: 54px;
+    min-height: 52px;
     flex-wrap: wrap;
-    padding: 6px 10px;
+    padding: 5px 8px;
     gap: 6px;
   }
 }
@@ -609,7 +609,7 @@ body,
   background:linear-gradient(114deg,#20343d, #12222b 49%,#0c1720);
   box-shadow:inset 0 1px #b1d3da10,0 4px 9px #0306174d;
   border-radius: 3px 12px 3px 12px;
-  padding:10px 12px;
+  padding:9px 11px;
 }
 .recipe-panel:hover { background:linear-gradient(114deg,#30464a,#192c36); }
 .recipe-panel > div:first-child > div { min-width:0; }
@@ -619,12 +619,12 @@ body,
 }
 .recipe-panel::after { transform:rotate(180deg); top:auto; left:auto; bottom:2px; right:2px; }
 .recipe-stone {
-  width:40px; height:40px; flex:none; display:grid; place-items:center;
+  width:38px; height:38px; flex:none; display:grid; place-items:center;
   border:1px solid color-mix(in srgb,currentColor 55%,transparent);
   background:radial-gradient(color-mix(in srgb,currentColor 30%,#071016),#061219 75%);
   border-radius:50%; box-shadow:inset 0 0 0 3px #09101d,0 0 0 2px #a2967030;
 }
-.recipe-panel .truncate.font-extrabold { font-size:14px; }
+.recipe-panel .truncate.font-extrabold { font-size:13.5px; }
 .recipe-panel > div:last-child span { border-radius:2px; }
 .coach-panel,.spell-btn,.slot-card,.toast-banner,.elite-seal {
   background:linear-gradient(125deg,#192c37f5,#0a1620f2);
@@ -632,9 +632,12 @@ body,
   border-radius:4px 10px;
   box-shadow:inset 0 0 0 2px #091019b0,0 4px 14px #04080c75;
 }
-.coach-panel > div:first-child { background:linear-gradient(110deg,#183138,#0b1720); }
-.coach-panel:not(.collapsed) { width:228px; }
+.coach-panel > div:first-child { background:linear-gradient(110deg,#183138,#0b1720); flex-shrink:0; }
+.coach-panel:not(.collapsed) { width:228px; max-height:calc(100% - 82px); }
+.coach-panel > div:last-child { min-height:0; flex:1; }
+.slot-card { min-width:112px; padding:5px 8px; cursor:pointer; color:inherit; }
 .slot-card.active { border-color:#e6bf79; background:linear-gradient(125deg,#594022,#142730); }
+.toast-banner { top:50px; padding:5px 14px; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:min(480px, 58%); }
 .btn-ui:not(.btn-gold,.btn-active,.btn-emerald,.btn-crimson) { background:linear-gradient(#1f333e,#12202c); }
 .btn-gold,.title-cta {
   background:linear-gradient(#ffe4a0,#e7b75e 48%,#bf8335);
@@ -650,19 +653,27 @@ body,
   content:""; position:absolute; inset:0; pointer-events:none;
   background:radial-gradient(ellipse at 50% 49%,transparent 54%,#030c1840 87%,#04081699);
 }
-@media (max-width:1300px) {
-  .hand-dock { overflow-x:auto; }
-  .slot-card { min-width:90px; padding:5px; }
-  .topbar-group {gap:4px;}
+@media (max-width:1360px) {
+  .hand-dock { overflow-x:auto; gap:8px; padding:6px 8px; }
+  .slot-card { min-width:94px; padding:4px 6px; gap:5px; }
+  .topbar-group { gap:4px; }
 }
 @media (max-width:820px) {
-  .app-shell:not(.is-title) {grid-template-rows:48px 1fr;}
-  .app-body { grid-template-columns:1fr; grid-template-rows:minmax(0,1fr) 40dvh; }
+  .app-shell:not(.is-title) { grid-template-rows:46px 1fr; }
+  .topbar { padding:0 6px; gap:6px; scrollbar-width:none; }
+  .topbar::-webkit-scrollbar { display:none; }
+  .topbar-sub { display:none; }
+  .app-body { grid-template-columns:1fr; grid-template-rows:minmax(0,1fr) 44dvh; }
   .app-shell.is-title .app-body { grid-template-rows:1fr; }
   .sidebar { overflow-y:auto; }
   .sidebar > div:last-child { flex:none; overflow:visible; }
-  .hand-dock { padding:4px; }
-  .spells-dock { transform:scale(.82); transform-origin:bottom left; }
+  .mobile-inspector { max-height:none !important; overflow-y:visible !important; flex-shrink:0; }
+  .perf-badge { top:auto; bottom:8px; right:8px; font-size:10px; padding:3px 7px; }
+  .hand-dock { padding:5px 6px; gap:6px; }
+  .slot-card { min-width:88px; padding:4px 5px; }
+  .coach-panel:not(.collapsed) { width:min(220px, 76vw); max-height:calc(100% - 68px); }
+  .spells-dock { transform:scale(.82); transform-origin:bottom left; bottom:8px; left:8px; }
+  .toast-banner { top:46px; max-width:90%; font-size:11px; }
 }
 
 .formation-panel { background:linear-gradient(115deg,#132c33,#101c29); border:1px solid #325059; padding:9px 11px; border-radius:8px; font-size:11px; color:#afc4cd; }

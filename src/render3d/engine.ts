@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
@@ -9,7 +8,7 @@ import { gridToWorldX, gridToWorldZ } from '../data/constants';
 import { getWaveSpec } from '../data/waves';
 import { previewCell, type GameState } from '../sim/state';
 import { stepSim } from '../sim/combat';
-import { detectSoftwareGl, MaterialPool } from './materials';
+import { createJewelBoxScene, detectSoftwareGl, MaterialPool } from './materials';
 import { FloatingIsland, type SkyThemeId } from './island';
 import { CrystalTowerManager } from './crystals';
 import { InstancedEntities } from './entities';
@@ -211,28 +210,35 @@ export class PrismEngine {
     this.renderer.info.autoReset = false;
     this.renderer.transmissionResolutionScale = 0.5;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.18;
+    this.renderer.toneMappingExposure = 1.14;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     if (this.renderer.shadowMap.enabled) {
-      this.renderer.shadowMap.type = THREE.PCFShadowMap;
+      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     }
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
     this.container.appendChild(this.renderer.domElement);
 
-    // 2. Scene, Sky/Fog, Studio IBL Environment (RoomEnvironment)
+    // 2. Scene, Sky/Fog, High-Contrast Studio Jewel-Box IBL Environment
     this.scene = new THREE.Scene();
     this.scene.background = SKY_THEMES.normal.bg.clone();
     this.scene.fog = new THREE.FogExp2(SKY_THEMES.normal.fog.getHex(), SKY_THEMES.normal.fogDensity);
 
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.envRT = this.pmrem.fromScene(new RoomEnvironment(), 0.04);
+    const jewelScene = createJewelBoxScene();
+    this.envRT = this.pmrem.fromScene(jewelScene, 0.025);
+    jewelScene.traverse(obj => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry.dispose();
+        (obj.material as THREE.Material).dispose();
+      }
+    });
     this.scene.environment = this.envRT.texture;
-    this.scene.environmentIntensity = 0.62;
+    this.scene.environmentIntensity = 0.88;
 
-    // 3. Camera & OrbitControls (Right-drag rotate, Wheel zoom, Middle-drag pan, Left-click board interact)
+    // 3. Camera & OrbitControls (Desktop right-drag rotate, wheel zoom, mid-pan; Touch drag rotate & pinch zoom)
     const w = Math.max(320, container.clientWidth);
     const h = Math.max(240, container.clientHeight);
     this.camera = new THREE.PerspectiveCamera(38, w / h, 0.5, 190);
@@ -251,38 +257,43 @@ export class PrismEngine {
       MIDDLE: THREE.MOUSE.PAN,
       RIGHT: THREE.MOUSE.ROTATE,
     };
+    this.controls.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_PAN,
+    };
     this.controls.addEventListener('start', () => {
       this.transitioningCam = false;
     });
 
-    // 4. Lighting
-    this.hemiLight = new THREE.HemisphereLight(0x9ec4ff, 0x261d3a, 0.88);
+    // 4. Three-Point Sanctuary Lighting (cool astral zenith, crisp key, warm gilded rim)
+    this.hemiLight = new THREE.HemisphereLight(0xa8ceff, 0x2a1f3f, 0.96);
     this.scene.add(this.hemiLight);
 
-    this.keyLight = new THREE.DirectionalLight(0xdbeaff, 1.9);
-    this.keyLight.position.set(16, 28, 18);
+    this.keyLight = new THREE.DirectionalLight(0xe4f0ff, 2.05);
+    this.keyLight.position.set(16, 29, 17);
     if (!this.isSoftwareGl) {
       this.keyLight.castShadow = true;
-      this.keyLight.shadow.mapSize.set(1024, 1024);
+      this.keyLight.shadow.mapSize.set(2048, 2048);
       this.keyLight.shadow.camera.left = -22;
       this.keyLight.shadow.camera.right = 18;
       this.keyLight.shadow.camera.top = 18;
       this.keyLight.shadow.camera.bottom = -18;
       this.keyLight.shadow.camera.near = 4;
       this.keyLight.shadow.camera.far = 70;
-      this.keyLight.shadow.bias = -0.0005;
+      this.keyLight.shadow.bias = -0.0004;
+      this.keyLight.shadow.normalBias = 0.02;
     }
     this.scene.add(this.keyLight);
 
-    this.rimLight = new THREE.DirectionalLight(0xf7c06a, 1.25);
-    this.rimLight.position.set(-20, 14, -18);
+    this.rimLight = new THREE.DirectionalLight(0xfac46e, 1.4);
+    this.rimLight.position.set(-20, 15, -18);
     this.scene.add(this.rimLight);
 
-    // 5. Postprocessing (selective high-threshold Bloom on GPU High mode only)
+    // 5. Postprocessing (selective high-threshold Bloom on GPU High mode only — never washes out board)
     if (!this.isSoftwareGl) {
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.28, 0.35, 1.12);
+      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.24, 0.42, 1.06);
       this.composer.addPass(this.bloomPass);
       // Convert the linear HDR composite to display space exactly once.
       this.outputPass = new OutputPass();
@@ -374,11 +385,12 @@ export class PrismEngine {
   private onPointerUp = (e: PointerEvent): void => {
     if (this.isTitleMode) return;
     const moved = Math.hypot(e.clientX - this.downX, e.clientY - this.downY);
+    const tapLimit = e.pointerType === 'touch' ? 12 : 7;
     if (this.downBtn === 2 && moved < 6 && this.state.forgeMode) {
       this.callbacks.onCancelForge();
       return;
     }
-    if (this.downBtn === 0 && moved < 7) {
+    if ((this.downBtn === 0 || e.pointerType === 'touch') && moved < tapLimit) {
       const rect = this.renderer.domElement.getBoundingClientRect();
       const cell = this.picker.pickCell(e.clientX, e.clientY, rect, this.camera);
       if (cell >= 0) {

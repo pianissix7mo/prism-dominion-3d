@@ -27,7 +27,7 @@ export function lifeCap(S: GameState) {
 }
 export function starPower(star: number) {
   // Continue with a tangent instead of compounding indefinitely.
-  return 1.32 ** Math.min(star, 32) * (1 + 0.28 * Math.max(0, star - 32));
+  return 1.26 ** Math.min(star, 32) * (1 + 0.24 * Math.max(0, star - 32));
 }
 export function crownPower(g: GemCell) {
   return 1 + 0.22 * Math.sqrt(Math.max(0, (g.level || 1) - 1) / 10);

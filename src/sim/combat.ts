@@ -9,6 +9,7 @@ import {
   addDecal,
   gemStat,
   keptGems,
+  keptGemsFast,
   newRoundSlots,
   pushToast,
   refreshAuras,
@@ -28,6 +29,11 @@ import {
   type SpawnSpec,
 } from './state';
 import { computeCoachAdvice } from './coach';
+
+const NATIVE_MATH_RANDOM = Math.random;
+function combatRnd(S: GameState): number {
+  return Math.random === NATIVE_MATH_RANDOM ? S.rnd() : Math.random();
+}
 
 // Reusable 23x23 spatial bucket index for fast O(local) targeting & AoE queries in 100-wave endless
 const enemyGrid: EnemyUnit[][] = Array.from({ length: CELLS }, () => []);
@@ -566,7 +572,7 @@ function doRicochet(
     if (cfg.slow) addSlow(e, cfg.slow, 2.2, g);
     if (cfg.shred) addShred(S, e, cfg.shred, 5.0);
     if (cfg.midasMult) addMidas(S, e, cfg.midasMult, 6.0, cfg.bossCoin || 0);
-    const isCrit = Math.random() < Math.min(0.99, st.critC + (e.lunarT > 0 ? e.lunarCrit : 0));
+    const isCrit = combatRnd(S) < Math.min(0.99, st.critC + (e.lunarT > 0 ? e.lunarCrit : 0));
     const finalD = d * execMult(e, cfg.execScale || 0) * (isCrit ? st.critX : 1);
     applyDamage(S, e, finalD, g, {
       isCrit: isCrit && first,
@@ -582,7 +588,7 @@ function doRicochet(
     let bd = 4.6;
     forEachEnemyInRadius(S, cur.x, cur.y, 4.6, (e, d2) => {
       if (e.id === cur.id) return;
-      const pen = (hitCount.get(e.id) || 0) * 1.4;
+      const pen = (hitCount.get(e.id) || 0) * 2.4;
       const score = Math.sqrt(d2) + pen;
       if (score < bd) {
         bd = score;
@@ -591,7 +597,7 @@ function doRicochet(
     });
     const next = nextTarget as EnemyUnit | null;
     if (!next && cfg.echoBoss && !cur.dead && cur.isBoss && b < Math.ceil(totalBounces * 0.5)) {
-      curDmg *= 1 + (cfg.bounceGrow || 0.18);
+      curDmg *= 1 + (cfg.bounceGrow || 0.14);
       const a = b * 1.9 + S.time * 4;
       spawnBeam(S, {
         x1: cur.x + Math.cos(a) * 1.2,
@@ -606,7 +612,7 @@ function doRicochet(
         life: 0.22,
         maxLife: 0.22,
       });
-      applyHit(cur, curDmg * 0.85, false);
+      applyHit(cur, curDmg * 0.65, false);
       continue;
     }
     if (!next) break;
@@ -673,15 +679,18 @@ function acquireTargets(S: GameState, g: GemCell, range: number, maxN = 1): Enem
   return list.slice(0, maxN);
 }
 
+const droneKeptMap = new Map<number, GemCell>();
+
 function stepDrones(S: GameState, dt: number): void {
   if (!S.drones.length) return;
   let previous: GemCell | undefined;
   let st!: ReturnType<typeof gemStat>;
   const list: EnemyUnit[] = [];
-  const keptMap = new Map<number, GemCell>();
-  for (const g of keptGems(S)) keptMap.set(g.id, g);
+  droneKeptMap.clear();
+  const kept = keptGemsFast(S);
+  for (let i = 0; i < kept.length; i++) droneKeptMap.set(kept[i].id, kept[i]);
   for (const d of S.drones) {
-    const owner = keptMap.get(d.ownerId);
+    const owner = droneKeptMap.get(d.ownerId);
     if (!owner || !owner.specId) continue;
     const sp = SPECIALS[owner.specId];
 
@@ -747,7 +756,7 @@ function stepDrones(S: GameState, dt: number): void {
         (target.fly ? sp.airBonus || 1 : 1) *
         execMult(target, sp.execScale ? sp.execScale * 0.4 : 0);
       const isCrit =
-        Math.random() < Math.min(0.99, st.critC + (target.lunarT > 0 ? target.lunarCrit : 0));
+        combatRnd(S) < Math.min(0.99, st.critC + (target.lunarT > 0 ? target.lunarCrit : 0));
       spawnBeam(S, {
         x1: d.x,
         y1: d.y,
@@ -791,7 +800,7 @@ function auxiliaryVolley(S: GameState, g: GemCell, p: EnemyUnit, base: number) {
       if (e !== p) applyDamage(S, e, splash, g, { silent: true });
     });
   }
-  const lightning = !!a?.storm && Math.random() < 0.22 * a.storm;
+  const lightning = !!a?.storm && combatRnd(S) < 0.22 * a.storm;
   const violet = (S.field.counts.amethyst || 0) >= 4;
   const compass = a?.compass || 0;
   const jumps = Math.ceil(compass) + (lightning ? 3 : 0) + (violet ? 1 : 0);
@@ -822,8 +831,7 @@ function auxiliaryVolley(S: GameState, g: GemCell, p: EnemyUnit, base: number) {
   }
 }
 
-export function fireTower(S: GameState, g: GemCell): boolean {
-  const st = gemStat(S, g);
+function fireTowerWithStat(S: GameState, g: GemCell, st: ReturnType<typeof gemStat>): boolean {
   const gx = gxOf(g.c) + 0.5;
   const gy = gyOf(g.c) + 0.5;
   const gz = g.specId ? 1.15 : 0.45 + g.q * 0.16;
@@ -834,10 +842,14 @@ export function fireTower(S: GameState, g: GemCell): boolean {
   return fired;
 }
 
+export function fireTower(S: GameState, g: GemCell): boolean {
+  return fireTowerWithStat(S, g, gemStat(S, g));
+}
+
 function shoot(S: GameState, g: GemCell, st: ReturnType<typeof gemStat>, gx: number, gy: number, gz: number) {
   const rollCrit = (t: EnemyUnit | null) => {
     const c = Math.min(0.99, st.critC + (t && t.lunarT > 0 ? t.lunarCrit : 0));
-    const isCrit = Math.random() < c;
+    const isCrit = combatRnd(S) < c;
     return { isCrit, dmg: isCrit ? st.dmg * st.critX : st.dmg };
   };
 
@@ -855,19 +867,33 @@ function shoot(S: GameState, g: GemCell, st: ReturnType<typeof gemStat>, gx: num
           switch (sp.sigil) {
             case 'ice':
               addSlow(t, 0.5, 2, g);
+              spawnRing(S, t.x, t.y, '#7ae8ff', 1.5, 0.25);
+              forEachEnemyInRadius(S, t.x, t.y, 1.5, o => {
+                if (o.id === t.id) return;
+                addSlow(o, 0.42, 1.8, g);
+                applyDamage(S, o, dmg * 0.55, g, { silent: true });
+              });
               break;
             case 'eye':
               if (t.isBoss || t.trait) dmg *= 2;
               break;
-            case 'lava':
-              if (t.burnDps <= st.dmg || t.burnT <= 0) {
-                t.burnDps = st.dmg;
+            case 'lava': {
+              const burn = st.dmg * 0.48;
+              if (t.burnDps <= burn || t.burnT <= 0) {
+                t.burnDps = burn;
                 t.burnTower = g;
                 t.burnT = 3;
               }
               break;
+            }
             case 'glass':
               addKnockback(t, 1.2);
+              spawnRing(S, t.x, t.y, '#78f2df', 1.5, 0.26);
+              forEachEnemyInRadius(S, t.x, t.y, 1.5, o => {
+                if (o.id === t.id) return;
+                addKnockback(o, 0.65);
+                applyDamage(S, o, dmg * 0.55, g, { silent: true });
+              });
               break;
             case 'abyss': {
               dmg += (Math.min(t.shield || 0, dmg * 3) * 2) / 3;
@@ -882,6 +908,73 @@ function shoot(S: GameState, g: GemCell, st: ReturnType<typeof gemStat>, gx: num
               break;
             case 'soul':
               addStun(t, 0.8);
+              spawnRing(S, t.x, t.y, '#ff9db9', 1.5, 0.26);
+              forEachEnemyInRadius(S, t.x, t.y, 1.5, o => {
+                if (o.id === t.id) return;
+                addStun(o, 0.42);
+                applyDamage(S, o, dmg * 0.55, g, { silent: true });
+              });
+              break;
+          }
+        } else {
+          // Base Relic Legendaries retain a lighter thematic combat perk so crafting them is always rewarding
+          switch (sp.sigil) {
+            case 'ice':
+              addSlow(t, 0.34, 1.8, g);
+              forEachEnemyInRadius(S, t.x, t.y, 1.3, o => {
+                if (o.id === t.id) return;
+                addSlow(o, 0.28, 1.5, g);
+                applyDamage(S, o, dmg * 0.42, g, { silent: true });
+              });
+              break;
+            case 'eye':
+              if (t.isBoss || t.trait) dmg *= 1.45;
+              break;
+            case 'tree':
+              addPoison(S, t, st.dmg * 0.32, 3.0, g);
+              break;
+            case 'idol':
+              addMidas(S, t, 0.25, 4.5, 2);
+              break;
+            case 'compass':
+              if (t.fly) dmg *= 1.85;
+              break;
+            case 'lava': {
+              const burn = st.dmg * 0.32;
+              if (t.burnDps <= burn || t.burnT <= 0) {
+                t.burnDps = burn;
+                t.burnTower = g;
+                t.burnT = 2.6;
+              }
+              forEachEnemyInRadius(S, t.x, t.y, 1.35, o => {
+                if (o.id === t.id) return;
+                applyDamage(S, o, dmg * 0.4, g, { silent: true });
+              });
+              break;
+            }
+            case 'glass':
+              addKnockback(t, 0.65);
+              forEachEnemyInRadius(S, t.x, t.y, 1.25, o => {
+                if (o.id === t.id) return;
+                applyDamage(S, o, dmg * 0.38, g, { silent: true });
+              });
+              break;
+            case 'abyss':
+              dmg += (Math.min(t.shield || 0, dmg * 2) * 1) / 2;
+              applyDamage(S, t, t.hp * 0.012, g, { pure: true, fractional: true, silent: true });
+              break;
+            case 'prism':
+              addAmp(t, 0.2, 2.5);
+              break;
+            case 'storm':
+              if (t.fly) dmg *= 2.2;
+              break;
+            case 'soul':
+              addStun(t, 0.42);
+              forEachEnemyInRadius(S, t.x, t.y, 1.25, o => {
+                if (o.id === t.id) return;
+                applyDamage(S, o, dmg * 0.38, g, { silent: true });
+              });
               break;
           }
         }
@@ -966,7 +1059,7 @@ function shoot(S: GameState, g: GemCell, st: ReturnType<typeof gemStat>, gx: num
         addLunar(e, sp.lunarCrit!, 5.0);
         addMidas(S, e, sp.midasMult!, 7.0, sp.bossCoin);
         addMirror(e, sp.mirrorPct!, sp.mirrorDur!, sp.mirrorRad!, sp.mirrorBase! * st.m, g);
-        if (Math.random() < 0.55) addStun(e, sp.stunT!);
+        if (combatRnd(S) < 0.55) addStun(e, sp.stunT!);
         const crush = e.hp * sp.crushPct! * (e.isBoss ? 0.38 : 1);
         applyDamage(S, e, dmg * mult * (e.id === p.id ? 1 : 0.72), g, {
           isCrit: isCrit && e.id === p.id,
@@ -1414,6 +1507,7 @@ function shoot(S: GameState, g: GemCell, st: ReturnType<typeof gemStat>, gx: num
       });
     } else if (sp.id === 'aegis_bastion') {
       const { isCrit, dmg } = rollCrit(p);
+      const rad = sp.splashR || 1.6;
       spawnBeam(S, {
         x1: gx,
         y1: gy,
@@ -1428,9 +1522,14 @@ function shoot(S: GameState, g: GemCell, st: ReturnType<typeof gemStat>, gx: num
         maxLife: 0.22,
       });
       addKnockback(p, sp.kbDist!);
-      addAmp(p, sp.amp!, 4.0);
-      applyDamage(S, p, dmg, g, { isCrit });
-      spawnRing(S, p.x, p.y, '#b8e4ff', 1.1, 0.24);
+      spawnRing(S, p.x, p.y, '#b8e4ff', rad, 0.28);
+      forEachEnemyInRadius(S, p.x, p.y, rad, e => {
+        addAmp(e, sp.amp!, 4.0);
+        applyDamage(S, e, dmg * (e.id === p.id ? 1 : 0.65), g, {
+          isCrit: isCrit && e.id === p.id,
+          silent: e.id !== p.id,
+        });
+      });
     } else if (
       sp.id === 'swarm_hive' ||
       sp.id === 'valkyrie_carrier' ||
@@ -1812,7 +1911,7 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
   const st = gemStat(S, g);
   const t = p.target && !p.target.dead ? p.target : null;
   const critChance = Math.min(0.99, st.critC + (t && t.lunarT > 0 ? t.lunarCrit : 0));
-  const isCrit = Math.random() < critChance;
+  const isCrit = combatRnd(S) < critChance;
   const dmg = isCrit ? p.dmg * st.critX : p.dmg;
 
   if (
@@ -1947,18 +2046,22 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
     addDecal(S, p.tx, p.ty, rad * 0.6, 'scorch');
     spawnShards(S, p.tx, p.ty, 0.3, E.hi, 5);
     forEachEnemyInRadius(S, p.tx, p.ty, rad, e => {
-      applyDamage(S, e, dmg * (e.fly ? 0.65 : 1) * (e === t ? 1 : E.splashK!), g, {
+      applyDamage(S, e, dmg * (e.fly ? 0.8 : 1) * (e === t ? 1 : E.splashK!), g, {
         isCrit: isCrit && e === t,
         silent: e !== t,
       });
     });
   } else if (p.kind === 'sapphire') {
-    if (t) {
-      addSlow(t, E.slow![q], E.slowT!, g);
-      addDecal(S, p.tx, p.ty, 0.75, 'frost');
-      applyDamage(S, t, dmg, g, { isCrit });
-    }
-    spawnRing(S, p.tx, p.ty, E.hi, 0.65, 0.22);
+    const rad = E.splashR ? E.splashR[q] : 1.0;
+    addDecal(S, p.tx, p.ty, rad * 0.72, 'frost');
+    spawnRing(S, p.tx, p.ty, E.hi, rad, 0.24);
+    forEachEnemyInRadius(S, p.tx, p.ty, rad, e => {
+      addSlow(e, E.slow![q], E.slowT!, g);
+      applyDamage(S, e, dmg * (e === t ? 1 : E.splashK || 0.45), g, {
+        isCrit: isCrit && e === t,
+        silent: e !== t,
+      });
+    });
   } else if (p.kind === 'emerald') {
     if (t) applyDamage(S, t, dmg * (t.fly ? 1.45 : 1), g, { isCrit });
     spawnShards(S, p.tx, p.ty, p.tz, E.hi, 3);
@@ -1983,7 +2086,7 @@ function onShotImpact(S: GameState, p: ProjectileVfx): void {
       const crush = t.hp * E.crushPct![q] * (t.isBoss ? 0.45 : 1);
       applyDamage(S, t, dmg, g, { isCrit });
       if (!t.dead) applyDamage(S, t, crush, g, { fractional: true, pure: true, silent: true });
-      if (!t.dead && Math.random() < E.stunC![q]) addStun(t, E.stunT![q]);
+      if (!t.dead && combatRnd(S) < E.stunC![q]) addStun(t, E.stunT![q]);
     }
     spawnRing(S, p.tx, p.ty, '#b599e6', 0.85, 0.24);
   } else if (p.kind === 'diamond') {
@@ -2040,12 +2143,23 @@ export function stepSim(S: GameState, dt: number): boolean {
   }
   stepDrones(S, dt);
 
-  for (let i = 0; i < CELLS; i++) {
-    const c = S.cells[i];
-    if (c?.type === 'GEM') {
+  if (S.phase === 'COMBAT') {
+    const keptAnim = keptGemsFast(S);
+    const spinMul = S.overdriveT > 0 ? 1.8 : 1;
+    for (let i = 0; i < keptAnim.length; i++) {
+      const c = keptAnim[i];
       if (c.dropAnim > 0) c.dropAnim = Math.max(0, c.dropAnim - dt * 4.5);
       if (c.recoil > 0) c.recoil = Math.max(0, c.recoil - dt * 8);
-      c.spin += dt * (c.specId ? 0.95 : c.q >= 3 ? 0.55 : 0.18) * (S.overdriveT > 0 ? 1.8 : 1);
+      c.spin += dt * (c.specId ? 0.95 : c.q >= 3 ? 0.55 : 0.18) * spinMul;
+    }
+  } else {
+    for (let i = 0; i < CELLS; i++) {
+      const c = S.cells[i];
+      if (c?.type === 'GEM') {
+        if (c.dropAnim > 0) c.dropAnim = Math.max(0, c.dropAnim - dt * 4.5);
+        if (c.recoil > 0) c.recoil = Math.max(0, c.recoil - dt * 8);
+        c.spin += dt * (c.specId ? 0.95 : c.q >= 3 ? 0.55 : 0.18) * (S.overdriveT > 0 ? 1.8 : 1);
+      }
     }
   }
 
@@ -2128,10 +2242,10 @@ export function stepSim(S: GameState, dt: number): boolean {
         if (victims.length) {
           Sound.stormZap();
           for (let k = 0; k < Math.min(isDoom ? 2 : 1, victims.length); k++) {
-            const v = victims[(Math.random() * victims.length) | 0];
+            const v = victims[(combatRnd(S) * victims.length) | 0];
             spawnBeam(S, {
-              x1: z.x + (Math.random() - 0.5) * 0.8,
-              y1: z.y + (Math.random() - 0.5) * 0.8,
+              x1: z.x + (combatRnd(S) - 0.5) * 0.8,
+              y1: z.y + (combatRnd(S) - 0.5) * 0.8,
               z1: 2.35,
               x2: v.x,
               y2: v.y,
@@ -2144,7 +2258,7 @@ export function stepSim(S: GameState, dt: number): boolean {
               jagged: true,
             });
             if (z.slow) addSlow(v, z.slow, 1.4, z.tower);
-            if (z.stunT && Math.random() < 0.42) addStun(v, z.stunT);
+            if (z.stunT && combatRnd(S) < 0.42) addStun(v, z.stunT);
             if (z.mirrorPct) addMirror(v, z.mirrorPct, z.mirrorDur!, z.mirrorRad!, z.mirrorBase!, z.tower);
             applyDamage(S, v, z.zapDmg || 50, z.tower, { pure: isDoom, silent: true });
           }
@@ -2327,13 +2441,17 @@ export function stepSim(S: GameState, dt: number): boolean {
   // Rebuild 23x23 spatial grid after movement for fast tower targeting & projectile splashes
   rebuildEnemyGrid(S.enemies);
 
-  for (let i = 0; i < CELLS; i++) {
-    const g = S.cells[i];
-    if (!g || g.type !== 'GEM' || g.cand) continue;
+  const keptCombat = keptGemsFast(S);
+  const hasEnemies = S.enemies.length > 0;
+  for (let i = 0; i < keptCombat.length; i++) {
+    const g = keptCombat[i];
     if (g.cd > 0) g.cd -= dt;
-    if (g.cd <= 0 && S.enemies.length > 0 && fireTower(S, g)) {
-      const interval = 1 / gemStat(S, g).rate;
-      g.cd = Math.max(g.cd, interval >= dt ? Math.max(0, Math.min(g.cd, 0) + interval) : interval);
+    if (g.cd <= 0 && hasEnemies) {
+      const st = gemStat(S, g);
+      if (fireTowerWithStat(S, g, st)) {
+        const interval = 1 / st.rate;
+        g.cd = Math.max(g.cd, interval >= dt ? Math.max(0, Math.min(g.cd, 0) + interval) : interval);
+      }
     }
   }
 

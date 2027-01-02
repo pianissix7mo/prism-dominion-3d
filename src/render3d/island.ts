@@ -197,37 +197,67 @@ export class FloatingIsland {
       [-11.85, 11.85],
       [11.85, 11.85],
     ];
-    const baseGeo = this.trackGeo(new THREE.CylinderGeometry(0.68, 0.92, 0.85, 6));
-    const bowlGeo = this.trackGeo(new THREE.CylinderGeometry(0.82, 0.45, 0.45, 6));
-    const flameGeo = this.trackGeo(new THREE.OctahedronGeometry(0.5, 0));
-    const flameMat = new THREE.MeshStandardMaterial({
-      color: 0xffe48f,
-      emissive: 0xff9b38,
-      emissiveIntensity: 2.2,
-      roughness: 0.2,
+    const baseGeo = this.trackGeo(new THREE.CylinderGeometry(0.68, 0.94, 0.86, 6));
+    const bowlGeo = this.trackGeo(new THREE.CylinderGeometry(0.84, 0.46, 0.44, 6));
+    const coalGeo = this.trackGeo(new THREE.CylinderGeometry(0.56, 0.42, 0.16, 6));
+    // Crossed double-plane flame geometry (1 draw call per brazier instead of 2)
+    const pA = new THREE.PlaneGeometry(1.18, 1.75, 1, 6);
+    pA.translate(0, 0.82, 0);
+    pA.rotateY(Math.PI / 4);
+    const pB = new THREE.PlaneGeometry(1.18, 1.75, 1, 6);
+    pB.translate(0, 0.82, 0);
+    pB.rotateY((3 * Math.PI) / 4);
+    const mergeCross = (a: THREE.BufferGeometry, b: THREE.BufferGeometry) => {
+      const aN = a.toNonIndexed();
+      const bN = b.toNonIndexed();
+      const pa = aN.getAttribute('position') as THREE.BufferAttribute;
+      const pb = bN.getAttribute('position') as THREE.BufferAttribute;
+      const ua = aN.getAttribute('uv') as THREE.BufferAttribute;
+      const ub = bN.getAttribute('uv') as THREE.BufferAttribute;
+      const pos = new Float32Array((pa.count + pb.count) * 3);
+      pos.set(pa.array as Float32Array, 0);
+      pos.set(pb.array as Float32Array, pa.count * 3);
+      const uv = new Float32Array((ua.count + ub.count) * 2);
+      uv.set(ua.array as Float32Array, 0);
+      uv.set(ub.array as Float32Array, ua.count * 2);
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+      a.dispose();
+      b.dispose();
+      aN.dispose();
+      bN.dispose();
+      return g;
+    };
+    const flameCrossGeo = this.trackGeo(mergeCross(pA, pB));
+
+    const coalMat = new THREE.MeshStandardMaterial({
+      color: 0xffd27a,
+      emissive: 0xff6b1c,
+      emissiveIntensity: 2.0,
+      roughness: 0.4,
       toneMapped: false,
     });
-    this.localMaterials.push(flameMat);
+    this.localMaterials.push(coalMat);
+    const flameMat = this.mats.createFlameShader();
+    this.waterfallMats.push(flameMat); // shares uTime updates cleanly
+
+    const bases = this.batch(this.group, baseGeo, this.mats.pedestalStone, corners.length);
+    const bowls = this.batch(this.group, bowlGeo, this.mats.gildedRim, corners.length);
+    const coals = this.batch(this.group, coalGeo, coalMat, corners.length);
 
     for (const [cx, cz] of corners) {
-      const g = new THREE.Group();
-      g.position.set(cx, 0.1, cz);
+      bases.transform.position.set(cx, 0.45, cz);
+      bases.append();
+      bowls.transform.position.set(cx, 1.02, cz);
+      bowls.append();
+      coals.transform.position.set(cx, 1.22, cz);
+      coals.append();
 
-      const base = new THREE.Mesh(baseGeo, this.mats.pedestalStone);
-      base.position.y = 0.35;
-      g.add(base);
-
-      const bowl = new THREE.Mesh(bowlGeo, this.mats.gildedRim);
-      bowl.position.y = 0.92;
-      g.add(bowl);
-
-      const flame = new THREE.Mesh(flameGeo, flameMat);
-      flame.scale.set(0.85, 1.7, 0.85);
-      flame.position.y = 1.52;
-      g.add(flame);
+      const flame = new THREE.Mesh(flameCrossGeo, flameMat);
+      flame.position.set(cx, 1.2, cz);
+      this.group.add(flame);
       this.brazierFlames.push(flame);
-
-      this.group.add(g);
     }
   }
 
@@ -498,9 +528,8 @@ export class FloatingIsland {
     // 3. Animate corner brazier flames
     for (let i = 0; i < this.brazierFlames.length; i++) {
       const f = this.brazierFlames[i];
-      const pulse = 1 + Math.sin(time * 7.5 + i * 1.9) * 0.14;
-      f.scale.set(0.85 * pulse, 1.7 * (1 + Math.cos(time * 9.2 + i) * 0.18), 0.85 * pulse);
-      f.rotation.y = time * 1.4 + i;
+      const pulse = 0.96 + Math.sin(time * 7.5 + i * 1.9) * 0.08;
+      f.scale.set(pulse, 0.95 + Math.cos(time * 9.2 + i) * 0.12, pulse);
     }
 
     // 4. Animate waypoint portal rings

@@ -4,6 +4,7 @@ export interface RouteResult {
   legs: number[][];
   cells: number[];
   steps: number;
+  cellSet?: Set<number>;
 }
 
 const DX = [1, 0, -1, 0];
@@ -112,5 +113,5 @@ export function computeRoute(blockedFn: (c: number) => boolean): RouteResult | n
     legs.push(seg);
     for (let k = 1; k < seg.length; k++) cells.push(seg[k]);
   }
-  return { legs, cells, steps: cells.length - 1 };
+  return { legs, cells, steps: cells.length - 1, cellSet: new Set(cells) };
 }

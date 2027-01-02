@@ -60,9 +60,9 @@ export interface QualityTier {
 
 export const QUAL: QualityTier[] = [
   { id: 0, name: '碎裂', mult: 1.0, rangeAdd: 0.0, rateAdd: 1.0, scale: 0.58, height: 0.48, rim: '#6c7687', text: '#aab4c4', caustic: 0.0, ascendCost: 45 },
-  { id: 1, name: '瑕疵', mult: 2.15, rangeAdd: 0.28, rateAdd: 1.05, scale: 0.72, height: 0.68, rim: '#c48a4f', text: '#e8b680', caustic: 0.14, ascendCost: 110 },
-  { id: 2, name: '普通', mult: 4.45, rangeAdd: 0.56, rateAdd: 1.12, scale: 0.86, height: 0.9, rim: '#c8d6e8', text: '#e8f1fc', caustic: 0.24, ascendCost: 240 },
-  { id: 3, name: '完美', mult: 8.8, rangeAdd: 0.9, rateAdd: 1.2, scale: 0.98, height: 1.14, rim: '#f2d37c', text: '#fff0bd', caustic: 0.36, ascendCost: 0 },
+  { id: 1, name: '瑕疵', mult: 2.0, rangeAdd: 0.28, rateAdd: 1.04, scale: 0.72, height: 0.68, rim: '#c48a4f', text: '#e8b680', caustic: 0.14, ascendCost: 110 },
+  { id: 2, name: '普通', mult: 3.6, rangeAdd: 0.56, rateAdd: 1.08, scale: 0.86, height: 0.9, rim: '#c8d6e8', text: '#e8f1fc', caustic: 0.24, ascendCost: 240 },
+  { id: 3, name: '完美', mult: 6.2, rangeAdd: 0.9, rateAdd: 1.14, scale: 0.98, height: 1.14, rim: '#f2d37c', text: '#fff0bd', caustic: 0.36, ascendCost: 0 },
 ];
 
 export const ECO = {
@@ -72,29 +72,29 @@ export const ECO = {
   baseWaveGold: 18,
   minerMax: 150,
   minerEffMax: 100,
-  minerCost: (m: number) => Math.round((28 + (m - 1) * 14) * Math.pow(1.062, Math.max(0, m - 5))),
-  minerEffCost: (lv: number) => Math.round((55 + lv * 35) * Math.pow(1.115, lv)),
-  minerYield: (lv: number) => Math.round(16 * (1 + lv * 0.4) * Math.pow(1.075, lv)),
+  minerCost: (m: number) => Math.round((28 + (m - 1) * 24) * Math.pow(1.095, Math.max(0, m - 3))),
+  minerEffCost: (lv: number) => Math.round((85 + lv * 52) * Math.pow(1.155, lv)),
+  minerYield: (lv: number) => Math.round(12 * (1 + lv * 0.34) * Math.pow(1.072, lv)),
   interestRate: 0.1,
-  interestCap: (lv: number) => Math.round(55 * (1 + lv * 0.55) * Math.pow(1.085, lv)),
+  interestCap: (lv: number) => Math.round(45 * (1 + lv * 0.42) * Math.pow(1.075, lv)),
   excavateCost: 15,
   rerollCost: (n: number) => 25 + n * 12,
-  directForgeCost: (q: number, buys: number) => (q === 3 ? 240 + buys * 55 : 110 + buys * 25),
+  directForgeCost: (q: number, buys: number) => (q === 3 ? 280 + buys * 75 : 135 + buys * 35),
   starCost: (tier: string, star: number) => {
     const base =
       tier === 'immortal'
-        ? 1200
+        ? 1400
         : tier === 'eternal'
-          ? 480
+          ? 540
           : tier === 'mythic'
-            ? 260
+            ? 290
             : tier === 'legendary'
-              ? 135
-              : 60;
-    return Math.round(base * Math.pow(1.62, star));
+              ? 150
+              : 68;
+    return Math.round(base * Math.pow(1.72, star));
   },
-  techCost: (base: number, lv: number) => Math.round(base * Math.pow(1.48, lv)),
-  healCost: (buys: number) => Math.round(170 * Math.pow(1.38, buys)),
+  techCost: (base: number, lv: number) => Math.round(base * Math.pow(1.52, lv)),
+  healCost: (buys: number) => Math.round(180 * Math.pow(1.42, buys)),
   spells: {
     overdrive: { cost: 90, cd: 18, dur: 8 },
     orbital: { cost: 160, cd: 22, rad: 4.2 },
@@ -102,12 +102,12 @@ export const ECO = {
   diff: [
     { name: '休闲', hpMult: 0.72 },
     { name: '标准', hpMult: 1.0 },
-    { name: '宗师', hpMult: 1.38 },
+    { name: '宗师', hpMult: 1.48 },
   ],
   risks: [
     { name: '稳健', hpMult: 1.0, goldMult: 1.0, bonusClear: 0 },
-    { name: '贪婪', hpMult: 1.38, goldMult: 1.6, bonusClear: 24 },
-    { name: '赌命', hpMult: 1.85, goldMult: 2.4, bonusClear: 58 },
+    { name: '贪婪', hpMult: 1.55, goldMult: 1.35, bonusClear: 18 },
+    { name: '赌命', hpMult: 2.45, goldMult: 1.72, bonusClear: 40 },
   ],
   qLevels: [
     { lv: 1, cost: 0, odds: [70, 25, 5, 0] },

@@ -4,7 +4,7 @@ import { AIR_SEG, gridToWorldX, gridToWorldZ, gxOf, gyOf } from '../data/constan
 import type { GameState } from '../sim/state';
 import type { MaterialPool } from './materials';
 
-const MAX_BEAMS = 96;
+const MAX_BEAMS = 320;
 const MAX_PILLARS = 32;
 const MAX_RINGS = 64;
 const MAX_DECALS = 48;
@@ -55,6 +55,9 @@ export class VfxRenderer {
   private vA = new THREE.Vector3();
   private vB = new THREE.Vector3();
   private vDir = new THREE.Vector3();
+  private vM1 = new THREE.Vector3();
+  private vM2 = new THREE.Vector3();
+  private vPerp = new THREE.Vector3();
   private projVec = new THREE.Vector3();
 
   constructor(private mats: MaterialPool) {
@@ -317,27 +320,60 @@ export class VfxRenderer {
     this.routePulseMat.opacity = (darkTheme ? .86 : .76) * Math.sqrt(density);
     this.airTrackMat.opacity = isFlyWave ? 0.74 + Math.sin(time * 4) * 0.16 : 0.12;
 
-    // 1. Batched Beams
+    // 1. Batched Dual-Core Beams & Multi-Segment Jagged Lightning (1 Draw Call)
     let bCount = 0;
+    const emitSeg = (a: THREE.Vector3, bPt: THREE.Vector3, rad: number, colorStr: string, mul: number) => {
+      if (bCount >= MAX_BEAMS) return;
+      this.vDir.subVectors(bPt, a);
+      const len = Math.max(0.04, this.vDir.length());
+      this.dummy.position.addVectors(a, bPt).multiplyScalar(0.5);
+      this.dummy.quaternion.setFromUnitVectors(this.upVec, this.vDir.normalize());
+      this.dummy.scale.set(rad, len, rad);
+      this.dummy.updateMatrix();
+      this.beamMesh.setMatrixAt(bCount, this.dummy.matrix);
+      this.tmpColor.set(colorStr).multiplyScalar(mul);
+      this.beamMesh.setColorAt(bCount, this.tmpColor);
+      bCount++;
+    };
+
     for (let i = 0; i < S.beams.length && bCount < MAX_BEAMS; i++) {
       const b = S.beams[i];
       this.vA.set(gridToWorldX(b.x1), Math.max(0.15, b.z1), gridToWorldZ(b.y1));
       this.vB.set(gridToWorldX(b.x2), Math.max(0.15, b.z2), gridToWorldZ(b.y2));
-      this.vDir.subVectors(this.vB, this.vA);
-      const len = Math.max(0.05, this.vDir.length());
-      this.dummy.position.addVectors(this.vA, this.vB).multiplyScalar(0.5);
-      this.dummy.quaternion.setFromUnitVectors(this.upVec, this.vDir.normalize());
       const frac = Math.max(0, b.life / b.maxLife);
-      const rad = Math.max(0.5, b.w * 0.42) * (0.45 + frac * 0.55);
-      this.dummy.scale.set(rad, len, rad);
-      this.dummy.updateMatrix();
-      this.beamMesh.setMatrixAt(bCount, this.dummy.matrix);
-      // Additive blending naturally fades brightness to transparent as color approaches 0
-      this.tmpColor.set(b.col).multiplyScalar(frac);
-      this.beamMesh.setColorAt(bCount, this.tmpColor);
-      bCount++;
+      const rad = Math.max(0.52, b.w * 0.44) * (0.45 + frac * 0.55);
+
+      if (b.jagged && bCount + 6 <= MAX_BEAMS) {
+        // 3-segment crackling electric bolt with deterministic flicker offset
+        this.vDir.subVectors(this.vB, this.vA);
+        const len = this.vDir.length();
+        const amp = Math.min(0.42, len * 0.14);
+        this.vPerp.set(-this.vDir.z, 0.25, this.vDir.x).normalize();
+        const flick = Math.sin(time * 48 + i * 7.3);
+        const j1 = flick * amp;
+        const j2 = -Math.cos(time * 42 + i * 5.1) * amp;
+        this.vM1.lerpVectors(this.vA, this.vB, 0.34).addScaledVector(this.vPerp, j1);
+        this.vM1.y += Math.abs(j1) * 0.45;
+        this.vM2.lerpVectors(this.vA, this.vB, 0.68).addScaledVector(this.vPerp, j2);
+        this.vM2.y += Math.abs(j2) * 0.35;
+
+        emitSeg(this.vA, this.vM1, rad, b.col, frac);
+        emitSeg(this.vM1, this.vM2, rad, b.col, frac);
+        emitSeg(this.vM2, this.vB, rad, b.col, frac);
+        if (b.core) {
+          emitSeg(this.vA, this.vM1, rad * 0.42, b.core, frac * 1.15);
+          emitSeg(this.vM1, this.vM2, rad * 0.42, b.core, frac * 1.15);
+          emitSeg(this.vM2, this.vB, rad * 0.42, b.core, frac * 1.15);
+        }
+      } else {
+        emitSeg(this.vA, this.vB, rad, b.col, frac);
+        if (b.core && bCount < MAX_BEAMS) {
+          emitSeg(this.vA, this.vB, rad * 0.42, b.core, frac * 1.2);
+        }
+      }
     }
     this.beamMesh.count = bCount;
+    this.beamMesh.visible = bCount > 0;
     if (bCount > 0) {
       this.beamMesh.instanceMatrix.needsUpdate = true;
       if (this.beamMesh.instanceColor) this.beamMesh.instanceColor.needsUpdate = true;
@@ -359,6 +395,7 @@ export class VfxRenderer {
       pCount++;
     }
     this.pillarMesh.count = pCount;
+    this.pillarMesh.visible = pCount > 0;
     if (pCount > 0) {
       this.pillarMesh.instanceMatrix.needsUpdate = true;
       if (this.pillarMesh.instanceColor) this.pillarMesh.instanceColor.needsUpdate = true;
@@ -390,6 +427,7 @@ export class VfxRenderer {
       rCount++;
     }
     this.ringMesh.count = rCount;
+    this.ringMesh.visible = rCount > 0;
     if (rCount > 0) {
       this.ringMesh.instanceMatrix.needsUpdate = true;
       if (this.ringMesh.instanceColor) this.ringMesh.instanceColor.needsUpdate = true;
@@ -416,6 +454,7 @@ export class VfxRenderer {
       dCount++;
     }
     this.decalMesh.count = dCount;
+    this.decalMesh.visible = dCount > 0;
     if (dCount > 0) {
       this.decalMesh.instanceMatrix.needsUpdate = true;
       if (this.decalMesh.instanceColor) this.decalMesh.instanceColor.needsUpdate = true;
@@ -510,14 +549,14 @@ export class VfxRenderer {
           ctx.fillText(traits[e.trait][0],sx,sy-8);
           ctx.restore();
         }
-        const bw = e.isBoss ? 56 : 26;
-        const bh = e.isBoss ? 5.5 : 3.2;
+        const bw = e.isBoss ? 64 : 30;
+        const bh = e.isBoss ? 6 : 3.8;
         const ratio = Math.max(0, Math.min(1, e.hp / e.maxHp));
         // High-contrast dark backdrop + subtle luminous rim for readability in crimson/void weather
         ctx.fillStyle = 'rgba(6, 9, 18, 0.92)';
         ctx.fillRect(sx - bw / 2 - 1.5, sy - bh / 2 - 1.5, bw + 3, bh + 3);
-        ctx.strokeStyle = e.isBoss ? 'rgba(255, 198, 120, 0.72)' : 'rgba(220, 236, 255, 0.35)';
-        ctx.lineWidth = 0.8;
+        ctx.strokeStyle = e.isBoss ? 'rgba(255, 206, 128, 0.82)' : 'rgba(220, 236, 255, 0.38)';
+        ctx.lineWidth = 0.9;
         ctx.strokeRect(sx - bw / 2 - 1.5, sy - bh / 2 - 1.5, bw + 3, bh + 3);
         ctx.fillStyle = e.isBoss
           ? '#ff5475'
@@ -527,6 +566,28 @@ export class VfxRenderer {
               ? '#f7ca62'
               : '#ff6678';
         ctx.fillRect(sx - bw / 2, sy - bh / 2, bw * ratio, bh);
+
+        // Boss energy shield overlay bar
+        if ((e.shield || 0) > 0) {
+          const shRatio = Math.max(0, Math.min(1, (e.shield || 0) / (e.maxHp * 0.15)));
+          ctx.fillStyle = '#70eeff';
+          ctx.fillRect(sx - bw / 2, sy - bh / 2 - 3.5, bw * shRatio, 2.2);
+        }
+
+        // Compact status debuff pips right below HP bar
+        let pipX = sx - bw / 2;
+        const pipY = sy + bh / 2 + 2.5;
+        const drawPip = (col: string) => {
+          ctx.fillStyle = col;
+          ctx.fillRect(pipX, pipY, 3.5, 2.5);
+          pipX += 4.8;
+        };
+        if (e.stunT > 0) drawPip('#fff08a');
+        if (e.slowT > 0) drawPip('#5ce4ff');
+        if (e.poisons.length > 0) drawPip('#c47aff');
+        if (e.burnT > 0) drawPip('#ff8438');
+        if (e.shredT > 0) drawPip('#ffd15c');
+        if (e.ampT > 0) drawPip('#ff7096');
       }
     }
 
